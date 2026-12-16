@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -20,11 +21,11 @@ use axum::{
     response::{Html, IntoResponse},
     routing::get,
 };
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWriteExt, net::TcpStream, sync::mpsc};
 
 const MAX_PEERS: usize = 5;
 const DEFAULT_PORT: u16 = 8443;
@@ -118,7 +119,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("The certificate is self-signed: accept the browser warning once.");
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    axum_server::bind_rustls(addr, tls)
+    axum_server::bind(addr)
+        .acceptor(RustlsAcceptor::new(tls).acceptor(RedirectPlainHttp))
         .serve(app.into_make_service())
         .await?;
     Ok(())
@@ -293,6 +295,52 @@ async fn load_or_create_cert(lan_ips: &[IpAddr]) -> Result<RustlsConfig, Box<dyn
         println!("Generated a new self-signed certificate in ./{CERT_DIR}/");
     }
     Ok(RustlsConfig::from_pem_file(cert_path, key_path).await?)
+}
+
+/// Runs before the TLS handshake. Typing the address without `https://`
+/// (the default on phones) sends plain HTTP to the TLS port, which browsers
+/// report as an invalid response; answer those with a redirect instead.
+#[derive(Clone)]
+struct RedirectPlainHttp;
+
+impl<S: Send + 'static> axum_server::accept::Accept<TcpStream, S> for RedirectPlainHttp {
+    type Stream = TcpStream;
+    type Service = S;
+    type Future = Pin<Box<dyn Future<Output = std::io::Result<(TcpStream, S)>> + Send>>;
+
+    fn accept(&self, mut stream: TcpStream, service: S) -> Self::Future {
+        Box::pin(async move {
+            let mut buf = [0u8; 2048];
+            let n = tokio::time::timeout(JOIN_TIMEOUT, stream.peek(&mut buf))
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+            // Every TLS connection starts with a handshake record (type 0x16).
+            if n == 0 || buf[0] == 0x16 {
+                return Ok((stream, service));
+            }
+            if let Some(location) = https_location(&String::from_utf8_lossy(&buf[..n])) {
+                let response = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+            Err(std::io::Error::other("plain HTTP on the TLS port"))
+        })
+    }
+}
+
+/// Builds the `https://` equivalent of a plain HTTP request's target.
+fn https_location(request: &str) -> Option<String> {
+    let mut lines = request.lines();
+    let path = lines.next()?.split_whitespace().nth(1)?;
+    let host = lines.find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("host").then(|| value.trim())
+    })?;
+    let valid = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_graphic());
+    (valid(host) && valid(path) && path.starts_with('/')).then(|| format!("https://{host}{path}"))
 }
 
 fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {

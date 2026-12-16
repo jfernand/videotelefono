@@ -89,4 +89,17 @@ mod tests {
         // printf '4600:p' | openssl dgst -sha1 -hmac north -binary | base64
         assert_eq!(pass, "O5DgGxFvg8j8+dEdVxuS3USsMXM=");
     }
+
+    #[test]
+    fn debug_output_hides_the_secret() {
+        let turn = TurnRest {
+            stun_urls: vec!["stun:s".into()],
+            turn_urls: vec![],
+            secret: b"hunter2".to_vec(),
+            ttl: Duration::from_secs(60),
+        };
+        let shown = format!("{turn:?}");
+        assert!(shown.contains("stun:s") && shown.contains("60"));
+        assert!(!shown.contains("hunter2") && !shown.contains("104"));
+    }
 }

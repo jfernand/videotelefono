@@ -16,6 +16,13 @@
 //   labels     JSON object overriding interface texts (see DEFAULT_LABELS).
 //              Also settable as the `labels` property.
 //
+// Properties:
+//   ticketProvider  Optional async function returning a fresh ticket. It is
+//                   called before every connection attempt, so the call
+//                   survives signaling reconnects after the `ticket`
+//                   attribute's ticket has expired. Set it before attaching
+//                   the element.
+//
 // Events (bubble, composed; details in `event.detail`):
 //   vc-joined {id, name}, vc-peer-joined {id, name}, vc-peer-left {id},
 //   vc-left, vc-full {max}, vc-denied {reason}, vc-error {message}
@@ -65,6 +72,14 @@ const DEFAULT_LABELS = {
   noCamera: 'No camera; joined with audio only.',
   noMedia: 'No camera or microphone; joined as a viewer.',
   screenFailed: 'Screen sharing failed.',
+};
+
+// Server message types that are re-emitted as DOM events with their fields.
+const EVENTS = {
+  'peer-joined': 'vc-peer-joined',
+  'peer-left': 'vc-peer-left',
+  full: 'vc-full',
+  denied: 'vc-denied',
 };
 
 const RECONNECT_DELAY_MS = 2000;
@@ -177,6 +192,8 @@ function format(template, values) {
 }
 
 export class VideoCall extends HTMLElement {
+  /** Optional `async () => string`; see the header comment. */
+  ticketProvider = null;
   #labels = { ...DEFAULT_LABELS };
   #ui = null;
   #session = null;
@@ -262,6 +279,8 @@ class Session {
     this.reconnectTimer = null;
     this.keepaliveTimer = null;
     this.myId = null;
+    this.pending = []; // messages that arrived before our welcome
+    this.pickingScreen = false;
     this.myName = '';
     this.iceServers = [];
     this.cameraStream = null;
@@ -329,81 +348,106 @@ class Session {
     return `${scheme}://${location.host}/ws`;
   }
 
-  connect() {
+  /** A ticket for this (re)connection: tickets are short-lived. */
+  async ticket() {
+    const provider = this.host.ticketProvider;
+    if (typeof provider !== 'function') return this.host.getAttribute('ticket');
+    try {
+      return await provider();
+    } catch (err) {
+      this.host.emit('vc-error', { message: `ticketProvider: ${err}` });
+      return null;
+    }
+  }
+
+  async connect() {
+    const ticket = await this.ticket();
+    if (this.ended) return;
     const ws = new WebSocket(this.signalingUrl());
     this.ws = ws;
-    ws.onopen = () => {
-      const join = {
-        type: 'join',
-        room: this.host.getAttribute('room') || 'default',
-        name: this.host.getAttribute('name') || '',
-      };
-      const ticket = this.host.getAttribute('ticket');
-      if (ticket) join.ticket = ticket;
-      ws.send(JSON.stringify(join));
-      clearInterval(this.keepaliveTimer);
-      this.keepaliveTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) ws.send('{"type":"ping"}');
-      }, KEEPALIVE_MS);
+    this.pending = [];
+    ws.onopen = () => this.sendJoin(ws, ticket);
+    ws.onmessage = (event) => this.onFrame(event.data);
+    ws.onclose = () => this.onClosed(ws);
+  }
+
+  sendJoin(ws, ticket) {
+    const join = {
+      type: 'join',
+      room: this.host.getAttribute('room') || 'default',
+      name: this.host.getAttribute('name') || '',
     };
-    ws.onmessage = (event) => {
-      let msg;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      this.onServerMessage(msg);
-    };
-    ws.onclose = () => {
-      if (this.ws !== ws) return;
-      clearInterval(this.keepaliveTimer);
-      // Peer ids are only valid within one signaling session.
-      for (const id of [...this.peers.keys()]) this.removePeer(id);
-      this.myId = null;
-      if (this.ended) return;
-      this.setStatus('reconnecting');
-      this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_DELAY_MS);
-    };
+    if (ticket) join.ticket = ticket;
+    ws.send(JSON.stringify(join));
+    clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) ws.send('{"type":"ping"}');
+    }, KEEPALIVE_MS);
+  }
+
+  onFrame(data) {
+    let msg;
+    try {
+      msg = JSON.parse(data);
+    } catch {
+      return;
+    }
+    // Another peer's join or first signal can overtake our own welcome;
+    // hold those until we know our id and ICE servers.
+    const needsWelcome = ['peer-joined', 'peer-left', 'signal'].includes(msg.type);
+    if (needsWelcome && this.myId === null) {
+      this.pending.push(msg);
+      return;
+    }
+    this.onServerMessage(msg);
+    if (msg.type === 'welcome') {
+      for (const held of this.pending.splice(0)) this.onServerMessage(held);
+    }
+  }
+
+  onClosed(ws) {
+    if (this.ws !== ws) return;
+    clearInterval(this.keepaliveTimer);
+    // Peer ids are only valid within one signaling session.
+    for (const id of [...this.peers.keys()]) this.removePeer(id);
+    this.myId = null;
+    if (this.ended) return;
+    this.setStatus('reconnecting');
+    this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_DELAY_MS);
   }
 
   onServerMessage(msg) {
-    switch (msg.type) {
-      case 'welcome':
-        this.myId = msg.id;
-        this.myName = msg.name;
-        this.iceServers = msg.iceServers || [];
-        if (this.status?.key === 'reconnecting') this.setStatus(null);
-        this.refreshLabels();
-        this.host.emit('vc-joined', { id: msg.id, name: msg.name });
-        for (const peer of msg.peers) this.addPeer(peer.id, peer.name);
-        break;
-      case 'peer-joined':
-        this.addPeer(msg.id, msg.name);
-        this.host.emit('vc-peer-joined', { id: msg.id, name: msg.name });
-        break;
-      case 'peer-left':
-        this.removePeer(msg.id);
-        this.host.emit('vc-peer-left', { id: msg.id });
-        break;
-      case 'signal': {
-        const peer = this.peers.get(msg.from);
-        if (!peer) break;
-        // One signal at a time per peer; each step is async.
-        peer.queue = peer.queue
-          .then(() => this.onSignal(peer, msg.data || {}))
-          .catch((err) => this.host.emit('vc-error', { message: String(err) }));
-        break;
-      }
-      case 'full':
-        this.endWith('full', { max: msg.max });
-        this.host.emit('vc-full', { max: msg.max });
-        break;
-      case 'denied':
-        this.endWith('denied', { reason: msg.reason });
-        this.host.emit('vc-denied', { reason: msg.reason });
-        break;
-    }
+    const handlers = {
+      welcome: () => this.onWelcome(msg),
+      'peer-joined': () => this.addPeer(msg.id, msg.name),
+      'peer-left': () => this.removePeer(msg.id),
+      signal: () => this.queueSignal(msg),
+      full: () => this.endWith('full', { max: msg.max }),
+      denied: () => this.endWith('denied', { reason: msg.reason }),
+    };
+    if (!Object.hasOwn(handlers, msg.type)) return;
+    handlers[msg.type]();
+    const { type, ...detail } = msg;
+    if (EVENTS[type]) this.host.emit(EVENTS[type], detail);
+  }
+
+  onWelcome(msg) {
+    this.myId = msg.id;
+    this.myName = msg.name;
+    this.iceServers = msg.iceServers || [];
+    if (this.status?.key === 'reconnecting') this.setStatus(null);
+    this.refreshLabels();
+    this.host.emit('vc-joined', { id: msg.id, name: msg.name });
+    for (const peer of msg.peers) this.addPeer(peer.id, peer.name);
+  }
+
+  /** One signal at a time per peer; handling each is async. */
+  queueSignal(msg) {
+    const peer = this.peers.get(msg.from);
+    if (!peer) return;
+    peer.queue = peer.queue
+      .then(() => this.onSignal(peer, msg.data || {}))
+      .catch((err) => this.host.emit('vc-error', { message: String(err) }));
   }
 
   endWith(key, values) {
@@ -434,18 +478,17 @@ class Session {
       screenSenders: [],
     };
     this.peers.set(id, peer);
+    this.wirePeer(peer);
 
-    pc.onnegotiationneeded = async () => {
-      try {
-        peer.makingOffer = true;
-        await pc.setLocalDescription();
-        this.sendSignal(id, { description: pc.localDescription });
-      } catch (err) {
-        this.host.emit('vc-error', { message: String(err) });
-      } finally {
-        peer.makingOffer = false;
-      }
-    };
+    if (this.cameraStream) {
+      for (const track of this.cameraStream.getTracks()) pc.addTrack(track, this.cameraStream);
+    }
+    if (this.screenStream) this.sendScreenTo(peer);
+  }
+
+  wirePeer(peer) {
+    const { pc, id } = peer;
+    pc.onnegotiationneeded = () => this.offer(peer);
     pc.onicecandidate = ({ candidate }) => this.sendSignal(id, { candidate });
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed') pc.restartIce();
@@ -458,11 +501,18 @@ class Session {
         if (stream.getTracks().length === 0) this.removeTile(this.remoteTileId(peer, stream.id));
       };
     };
+  }
 
-    if (this.cameraStream) {
-      for (const track of this.cameraStream.getTracks()) pc.addTrack(track, this.cameraStream);
+  async offer(peer) {
+    try {
+      peer.makingOffer = true;
+      await peer.pc.setLocalDescription();
+      this.sendSignal(peer.id, { description: peer.pc.localDescription });
+    } catch (err) {
+      this.host.emit('vc-error', { message: String(err) });
+    } finally {
+      peer.makingOffer = false;
     }
-    if (this.screenStream) this.sendScreenTo(peer);
   }
 
   async onSignal(peer, { description, candidate, screen }) {
@@ -515,12 +565,16 @@ class Session {
       this.stopScreen({ notify: true });
       return;
     }
+    if (this.pickingScreen) return; // the browser's picker is already open
+    this.pickingScreen = true;
     let stream;
     try {
       stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
     } catch (err) {
       if (err.name !== 'NotAllowedError') this.setStatus('screenFailed');
       return;
+    } finally {
+      this.pickingScreen = false;
     }
     if (this.ended) {
       this.stopTracks(stream);

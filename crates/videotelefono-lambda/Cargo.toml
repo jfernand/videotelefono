@@ -23,3 +23,6 @@ aws_lambda_events = { version = "1.2.1", default-features = false, features = ["
 lambda_runtime = "1.5.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 serde_json.workspace = true
+
+[dev-dependencies]
+videotelefono-room = { workspace = true, features = ["memory"] }

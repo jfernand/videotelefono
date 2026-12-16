@@ -3,10 +3,10 @@
 //! ```sh
 //! docker run --rm -p 8000:8000 amazon/dynamodb-local
 //! VT_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 \
-//!     cargo test -p videotelefono-room --features dynamodb --test dynamodb
+//!     cargo test -p videotelefono-room --features dynamodb --test dynamodb -- --ignored
 //! ```
 //!
-//! Skipped (passes trivially) when the variable is not set.
+//! Ignored by default, because they need that endpoint.
 #![cfg(feature = "dynamodb")]
 
 use std::sync::Arc;
@@ -70,14 +70,17 @@ fn others(outcome: JoinOutcome) -> Vec<String> {
 }
 
 #[tokio::test]
+#[ignore = "needs VT_TEST_DYNAMODB_ENDPOINT"]
 async fn join_leave_and_capacity() {
     let Some(store) = store().await else {
-        eprintln!("VT_TEST_DYNAMODB_ENDPOINT not set; skipping");
-        return;
+        panic!("VT_TEST_DYNAMODB_ENDPOINT not set");
     };
     assert!(others(store.join("r", "a", "Ana", 2).await.unwrap()).is_empty());
     assert_eq!(others(store.join("r", "b", "Bea", 2).await.unwrap()), ["a"]);
-    assert_eq!(store.join("r", "c", "Cy", 2).await.unwrap(), JoinOutcome::Full);
+    assert_eq!(
+        store.join("r", "c", "Cy", 2).await.unwrap(),
+        JoinOutcome::Full
+    );
     assert_eq!(
         store.join("other", "a", "Ana", 2).await.unwrap(),
         JoinOutcome::AlreadyJoined
@@ -86,7 +89,10 @@ async fn join_leave_and_capacity() {
     assert_eq!(store.room_of("c").await.unwrap(), None);
 
     let left = store.leave("a").await.unwrap().unwrap();
-    assert_eq!((left.room.as_str(), left.remaining), ("r", vec!["b".to_owned()]));
+    assert_eq!(
+        (left.room.as_str(), left.remaining),
+        ("r", vec!["b".to_owned()])
+    );
     assert!(store.leave("a").await.unwrap().is_none());
     assert_eq!(store.room_of("a").await.unwrap(), None);
 
@@ -95,10 +101,10 @@ async fn join_leave_and_capacity() {
 }
 
 #[tokio::test]
+#[ignore = "needs VT_TEST_DYNAMODB_ENDPOINT"]
 async fn concurrent_joins_respect_capacity() {
     let Some(store) = store().await else {
-        eprintln!("VT_TEST_DYNAMODB_ENDPOINT not set; skipping");
-        return;
+        panic!("VT_TEST_DYNAMODB_ENDPOINT not set");
     };
     let store = Arc::new(store);
     let joins = (0..12).map(|i| {
@@ -117,5 +123,53 @@ async fn concurrent_joins_respect_capacity() {
             Err(_) => {}
         }
     }
-    assert_eq!(joined, 5, "exactly the capacity is admitted ({full} saw Full)");
+    assert_eq!(
+        joined, 5,
+        "exactly the capacity is admitted ({full} saw Full)"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VT_TEST_DYNAMODB_ENDPOINT"]
+async fn silent_members_lose_their_seat_and_pings_keep_it() {
+    let Some(store) = store().await else {
+        panic!("VT_TEST_DYNAMODB_ENDPOINT not set");
+    };
+    // With no time to live, a member is stale as soon as it has joined.
+    let fleeting = store.clone().with_ttl(std::time::Duration::ZERO);
+    assert!(others(fleeting.join("r", "ghost", "Ghost", 1).await.unwrap()).is_empty());
+    assert!(others(store.join("r", "a", "Ana", 1).await.unwrap()).is_empty());
+
+    // A ping through a store with a real TTL makes the ghost count again.
+    store.touch("ghost").await.unwrap();
+    assert_eq!(
+        store.join("r", "b", "Bea", 2).await.unwrap(),
+        JoinOutcome::Full
+    );
+    store.touch("nobody").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs VT_TEST_DYNAMODB_ENDPOINT"]
+async fn joins_racing_leaves_never_see_departed_members() {
+    let Some(store) = store().await else {
+        panic!("VT_TEST_DYNAMODB_ENDPOINT not set");
+    };
+    let store = Arc::new(store);
+    for round in 0..20 {
+        let (room, old, new) = (
+            format!("race{round}"),
+            format!("old{round}"),
+            format!("new{round}"),
+        );
+        store.join(&room, &old, "x", 5).await.unwrap();
+        let leaving = {
+            let (store, old) = (store.clone(), old.clone());
+            tokio::spawn(async move { store.leave(&old).await.unwrap().unwrap() })
+        };
+        let seen = others(store.join(&room, &new, "x", 5).await.unwrap());
+        let told = leaving.await.unwrap().remaining.contains(&new);
+        // Either the newcomer never heard of the leaver, or it is told.
+        assert!(seen.is_empty() || told, "round {round}: ghost member");
+    }
 }

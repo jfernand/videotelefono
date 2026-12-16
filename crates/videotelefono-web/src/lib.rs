@@ -49,3 +49,61 @@ mod axum_routes {
 
 #[cfg(feature = "axum")]
 pub use axum_routes::{component_router, router};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assets_are_the_component_and_a_page_that_loads_it() {
+        assert!(VIDEO_CALL_JS.contains("customElements.define('video-call'"));
+        assert!(INDEX_HTML.contains(r#"<script type="module" src="video-call.js">"#));
+    }
+
+    #[cfg(feature = "axum")]
+    mod routes {
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header::CONTENT_TYPE},
+        };
+        use tower::ServiceExt;
+
+        use crate::*;
+
+        async fn get(app: Router, path: &str) -> (StatusCode, String, String) {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let kind = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .map(|v| v.to_str().unwrap().to_owned());
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (
+                status,
+                kind.unwrap_or_default(),
+                String::from_utf8(body.to_vec()).unwrap(),
+            )
+        }
+
+        #[tokio::test]
+        async fn full_router_serves_page_and_component() {
+            let (status, kind, body) = get(router(), "/").await;
+            assert_eq!((status, kind.as_str()), (StatusCode::OK, HTML_CONTENT_TYPE));
+            assert_eq!(body, INDEX_HTML);
+            let (status, kind, body) = get(router(), "/video-call.js").await;
+            assert_eq!((status, kind.as_str()), (StatusCode::OK, JS_CONTENT_TYPE));
+            assert_eq!(body, VIDEO_CALL_JS);
+        }
+
+        #[tokio::test]
+        async fn component_router_serves_only_the_component() {
+            assert_eq!(
+                get(component_router(), "/video-call.js").await.2,
+                VIDEO_CALL_JS
+            );
+            assert_eq!(get(component_router(), "/").await.0, StatusCode::NOT_FOUND);
+        }
+    }
+}

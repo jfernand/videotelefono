@@ -41,6 +41,11 @@ TLS-terminating proxy (`VT_TLS=off`).
    ```
    with the signaling backend configured with the same `VT_TICKET_SECRET`.
 
+   Tickets should be short-lived, so for calls that must survive a signaling
+   reconnect set `call.ticketProvider = async () => (await fetch('/ticket')).text()`
+   before attaching the element; it is asked for a fresh ticket on every
+   connection attempt. A ticket admits whoever holds it until it expires.
+
 ### Styling
 
 The component has neutral defaults that follow the page's light/dark
@@ -73,9 +78,9 @@ in the header of
 | Variable | Meaning |
 |---|---|
 | `VT_MAX_PEERS` | Room capacity (default 5) |
-| `VT_TICKET_SECRET` | Require join tickets signed with this secret |
+| `VT_TICKET_SECRET` | Require join tickets signed with this secret (at least 16 bytes). Unset: anyone may join |
 | `VT_STUN_URLS` | Comma-separated `stun:` URLs |
-| `VT_TURN_URLS`, `VT_TURN_SECRET`, `VT_TURN_TTL_SECS` | TURN relay with coturn-style shared-secret credentials |
+| `VT_TURN_URLS`, `VT_TURN_SECRET`, `VT_TURN_TTL_SECS` | TURN relay with coturn-style shared-secret credentials; requires `VT_TICKET_SECRET` |
 | `VT_DYNAMODB_TABLE` | Rooms table (Lambda: required; server: feature `dynamodb`) |
 | `VT_CALLBACK_URL` | Lambda only: API Gateway management endpoint, needed with custom domains |
 | `VT_TLS=off` | Server only: plain HTTP behind a reverse proxy |
@@ -84,10 +89,33 @@ On a single LAN no STUN or TURN is needed. Across the internet, STUN lets
 most peers connect directly; TURN relays media for the rest (mobile
 carriers, strict firewalls). Relayed media stays end-to-end encrypted.
 
+A variable that is set but blank is an error, so a deployment that fails to
+fill in a secret does not silently run without authentication.
+
+## Testing
+
+```sh
+cargo test --workspace --all-features          # unit, model and WebSocket tests
+cargo mutants -j 1                              # mutation testing (.cargo/mutants.toml)
+cd fuzz && cargo +nightly fuzz run signaling    # also: client_msg, names, ticket
+```
+
+The signaling state machine is checked against a small reference model
+(`crates/videotelefono-room/tests/model`) by a property test and by the
+`signaling` fuzz target. The DynamoDB store needs a database:
+
+```sh
+docker run --rm -p 8000:8000 amazon/dynamodb-local
+VT_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 \
+    cargo test -p videotelefono-room --features dynamodb --test dynamodb -- --ignored
+```
+
 ## Limits
 
 - Mesh: each participant uploads one stream per other participant, so 5 is
   the practical ceiling.
+- With the DynamoDB store, a member that stops pinging loses its seat after
+  5 minutes (`DynamoStore::with_ttl`); the component pings every minute.
 - API Gateway closes WebSockets after 2 hours; the component reconnects
   automatically, which briefly drops and re-establishes the call.
 

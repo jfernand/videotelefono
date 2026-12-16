@@ -57,7 +57,11 @@ pub fn mint(secret: &[u8], room: &str, name: &str, ttl: Duration) -> String {
         name: name.to_owned(),
         exp: now() + ttl.as_secs(),
     };
-    let payload = B64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
+    sign(secret, &claims)
+}
+
+fn sign(secret: &[u8], claims: &Claims) -> String {
+    let payload = B64.encode(serde_json::to_vec(claims).expect("claims serialize"));
     let signed = format!("{VERSION}.{payload}");
     let mut mac = mac(secret);
     mac.update(signed.as_bytes());
@@ -137,7 +141,10 @@ mod tests {
         // Swap in a payload naming someone else, keeping the old MAC.
         let forged_payload = B64.encode(br#"{"room":"r","name":"eve","exp":99999999999}"#);
         let tag = ticket.rsplit_once('.').unwrap().1;
-        assert!(auth.verify(&format!("v1.{forged_payload}.{tag}"), "r").is_err());
+        assert!(
+            auth.verify(&format!("v1.{forged_payload}.{tag}"), "r")
+                .is_err()
+        );
 
         let expired = mint(SECRET, "r", "ana", Duration::ZERO);
         assert_eq!(auth.verify(&expired, "r").unwrap_err(), "ticket expired");
@@ -150,5 +157,47 @@ mod tests {
             ticket: None,
         };
         assert!(auth.authorize(&request).is_err());
+    }
+
+    fn claims(ticket: &str) -> Claims {
+        let payload = ticket.split('.').nth(1).unwrap();
+        serde_json::from_slice(&B64.decode(payload).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn expiry_is_wall_clock_time_plus_ttl() {
+        let before = now();
+        let exp = claims(&mint(SECRET, "r", "ana", Duration::from_secs(600))).exp;
+        assert!(before > 1_700_000_000, "the clock reads a real date");
+        assert!((before + 600..=before + 602).contains(&exp));
+    }
+
+    #[test]
+    fn expiry_is_checked_against_the_clock() {
+        let auth = TicketAuthorizer::new(SECRET.to_vec());
+        let ticket = |exp| {
+            let claims = Claims {
+                room: "r".into(),
+                name: "ana".into(),
+                exp,
+            };
+            sign(SECRET, &claims)
+        };
+        assert_eq!(
+            auth.verify(&ticket(1_000), "r").unwrap_err(),
+            "ticket expired"
+        );
+        assert_eq!(
+            auth.verify(&ticket(now()), "r").unwrap_err(),
+            "ticket expired"
+        );
+        assert_eq!(auth.verify(&ticket(now() + 60), "r").unwrap(), "ana");
+    }
+
+    #[test]
+    fn debug_output_hides_the_secret() {
+        let shown = format!("{:?}", TicketAuthorizer::new(b"hunter2hunter2".to_vec()));
+        assert!(shown.contains("TicketAuthorizer"));
+        assert!(!shown.contains("hunter2") && !shown.contains("104"));
     }
 }

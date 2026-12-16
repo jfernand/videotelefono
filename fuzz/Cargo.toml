@@ -1,0 +1,45 @@
+[package]
+name = "videotelefono-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the main workspace: needs nightly and libFuzzer.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+videotelefono-protocol = { path = "../crates/videotelefono-protocol" }
+videotelefono-room = { path = "../crates/videotelefono-room", features = ["memory", "ticket"] }
+
+[[bin]]
+name = "client_msg"
+path = "fuzz_targets/client_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ticket"
+path = "fuzz_targets/ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signaling"
+path = "fuzz_targets/signaling.rs"
+test = false
+doc = false
+bench = false

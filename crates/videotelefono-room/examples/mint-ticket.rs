@@ -13,5 +13,8 @@ fn main() {
         std::process::exit(2);
     };
     let ttl = rest.first().and_then(|s| s.parse().ok()).unwrap_or(300);
-    println!("{}", mint(secret.as_bytes(), room, name, Duration::from_secs(ttl)));
+    println!(
+        "{}",
+        mint(secret.as_bytes(), room, name, Duration::from_secs(ttl))
+    );
 }

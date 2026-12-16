@@ -30,7 +30,13 @@ async fn main() -> Result<(), BoxError> {
             .map_err(|_| format!("invalid port {arg:?}; usage: videotelefono [port]"))?,
         None => DEFAULT_PORT,
     };
-    let config = env::config_from_env()?;
+    let env::EnvConfig {
+        config,
+        tickets_required,
+    } = env::config_from_env()?;
+    if tickets_required {
+        println!("Join tickets are required (VT_TICKET_SECRET is set).");
+    }
 
     #[cfg(feature = "dynamodb")]
     if let Ok(table) = std::env::var("VT_DYNAMODB_TABLE") {
@@ -51,9 +57,6 @@ async fn main() -> Result<(), BoxError> {
 }
 
 async fn serve<S: RoomStore + 'static>(port: u16, signaling: Signaling<S>) -> Result<(), BoxError> {
-    if env::tickets_required() {
-        println!("Join tickets are required (VT_TICKET_SECRET is set).");
-    }
     let app = Router::new()
         .merge(videotelefono_web::router())
         .merge(videotelefono_server::router(Arc::new(signaling)));
@@ -67,7 +70,8 @@ async fn serve<S: RoomStore + 'static>(port: u16, signaling: Signaling<S>) -> Re
     }
 
     let lan_ips = tls::lan_ips();
-    let tls_config = tls::load_or_create_cert(&lan_ips).await?;
+    let tls_config =
+        tls::load_or_create_cert(std::path::Path::new(tls::CERT_DIR), &lan_ips).await?;
     println!("videotelefono is running. Open one of:");
     println!("  https://localhost:{port}");
     for ip in &lan_ips {

@@ -18,5 +18,9 @@ axum = ["dep:axum"]
 [dependencies]
 axum = { workspace = true, optional = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { version = "0.5.3", features = ["util"] }
+
 [package.metadata.docs.rs]
 all-features = true

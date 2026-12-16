@@ -25,7 +25,11 @@ pub const MAX_ROOM_CHARS: usize = 64;
 
 /// Messages sent by a browser.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ClientMsg {
     /// Must be the first message on a connection.
     Join {
@@ -48,7 +52,11 @@ pub enum ClientMsg {
 
 /// Messages sent by the signaling backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ServerMsg {
     /// Accepted into the room. `peers` are the members already present; the
     /// client connects to each of them using `ice_servers`.
@@ -58,14 +66,26 @@ pub enum ServerMsg {
         peers: Vec<PeerInfo>,
         ice_servers: Vec<IceServer>,
     },
-    PeerJoined { id: PeerId, name: String },
-    PeerLeft { id: PeerId },
-    Signal { from: PeerId, data: Value },
+    PeerJoined {
+        id: PeerId,
+        name: String,
+    },
+    PeerLeft {
+        id: PeerId,
+    },
+    Signal {
+        from: PeerId,
+        data: Value,
+    },
     /// The room is at capacity; the backend closes the connection.
-    Full { max: usize },
+    Full {
+        max: usize,
+    },
     /// The join was refused (bad room name, invalid ticket, …); the backend
     /// closes the connection.
-    Denied { reason: String },
+    Denied {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,12 +137,20 @@ pub fn valid_room(room: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
 }
 
-/// Strips control characters, trims, and truncates to [`MAX_NAME_CHARS`].
-/// Empty names become `"Guest"`.
+/// Characters that are invisible or reorder the text around them, which
+/// would let one participant's label imitate another's.
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Strips control, invisible and bidi-override characters, trims, and
+/// truncates to [`MAX_NAME_CHARS`]. Empty names become `"Guest"`.
 pub fn clean_name(raw: &str) -> String {
     let name: String = raw
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !is_deceptive(*c))
         .take(MAX_NAME_CHARS)
         .collect();
     match name.trim() {
@@ -166,8 +194,11 @@ mod tests {
                    "iceServers": [{"urls": ["stun:example.org"]}]})
         );
         assert_eq!(
-            serde_json::to_value(ServerMsg::PeerJoined { id: "b".into(), name: "x".into() })
-                .unwrap()["type"],
+            serde_json::to_value(ServerMsg::PeerJoined {
+                id: "b".into(),
+                name: "x".into()
+            })
+            .unwrap()["type"],
             "peer-joined"
         );
     }
@@ -178,12 +209,66 @@ mod tests {
         assert!(!valid_room(""));
         assert!(!valid_room("has space"));
         assert!(!valid_room(&"x".repeat(65)));
+        assert!(valid_room(&"x".repeat(64)));
+        assert!(valid_room("a-b_c.d:e/9"));
+        assert!(!valid_room("sala/ñ"));
     }
 
     #[test]
     fn names() {
         assert_eq!(clean_name("  "), "Guest");
         assert_eq!(clean_name("a\u{7}b"), "ab");
+        assert_eq!(clean_name("ana\u{202E}\u{200B}\u{2066}\u{FEFF}x"), "anax");
+        assert_eq!(clean_name("  José  "), "José");
+        assert_eq!(clean_name(&"n".repeat(32)).len(), MAX_NAME_CHARS);
         assert_eq!(clean_name(&"n".repeat(40)).len(), MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn messages_round_trip_through_json() {
+        let client = [
+            ClientMsg::Join {
+                room: "r".into(),
+                name: "n".into(),
+                ticket: Some("t".into()),
+            },
+            ClientMsg::Signal {
+                to: "p".into(),
+                data: json!({"candidate": null}),
+            },
+            ClientMsg::Ping,
+        ];
+        for msg in client {
+            assert_eq!(ClientMsg::from_json(&msg.to_json()).unwrap(), msg);
+        }
+        let server = [
+            ServerMsg::PeerLeft { id: "p".into() },
+            ServerMsg::Signal {
+                from: "p".into(),
+                data: json!(1),
+            },
+            ServerMsg::Full { max: 5 },
+            ServerMsg::Denied {
+                reason: "no".into(),
+            },
+        ];
+        for msg in server {
+            assert_eq!(ServerMsg::from_json(&msg.to_json()).unwrap(), msg);
+        }
+        assert_eq!(ClientMsg::Ping.to_json(), r#"{"type":"ping"}"#);
+        assert!(ClientMsg::from_json("{}").is_err());
+        assert!(ServerMsg::from_json(r#"{"type":"ping"}"#).is_err());
+    }
+
+    #[test]
+    fn only_refusals_are_terminal() {
+        assert!(ServerMsg::Full { max: 5 }.is_terminal());
+        assert!(
+            ServerMsg::Denied {
+                reason: "no".into()
+            }
+            .is_terminal()
+        );
+        assert!(!ServerMsg::PeerLeft { id: "p".into() }.is_terminal());
     }
 }

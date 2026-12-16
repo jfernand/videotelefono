@@ -37,6 +37,14 @@ pub trait RoomStore: Send + Sync {
     fn leave(&self, peer: &str) -> impl Future<Output = Result<Option<Left>, StoreError>> + Send;
 
     /// The room `peer` belongs to, if any.
-    fn room_of(&self, peer: &str)
-    -> impl Future<Output = Result<Option<RoomId>, StoreError>> + Send;
+    fn room_of(
+        &self,
+        peer: &str,
+    ) -> impl Future<Output = Result<Option<RoomId>, StoreError>> + Send;
+
+    /// Records that `peer` is still connected (it sent a keepalive). Stores
+    /// that expire silent members must extend its membership here.
+    fn touch(&self, _peer: &str) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async { Ok(()) }
+    }
 }

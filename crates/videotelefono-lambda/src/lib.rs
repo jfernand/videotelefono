@@ -18,27 +18,21 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Mutex,
-};
+use std::collections::VecDeque;
 
-use aws_config::SdkConfig;
 use aws_lambda_events::apigw::{ApiGatewayProxyResponse, ApiGatewayWebsocketProxyRequest};
-use aws_sdk_apigatewaymanagement::{
-    Client, operation::post_to_connection::PostToConnectionError, primitives::Blob,
-};
 pub use videotelefono_room as room;
 use videotelefono_room::{Outgoing, RoomStore, Signaling, StoreError};
 
 pub use aws_lambda_events;
 
+mod gateway;
+pub use gateway::{Connections, Gateway, Posted};
+
 /// Handles API Gateway WebSocket events.
-pub struct WebSocketHandler<S> {
+pub struct WebSocketHandler<S, C = Gateway> {
     signaling: Signaling<S>,
-    sdk: SdkConfig,
-    callback_url: Option<String>,
-    clients: Mutex<HashMap<String, Client>>,
+    connections: C,
 }
 
 fn response(status: i64) -> ApiGatewayProxyResponse {
@@ -47,22 +41,12 @@ fn response(status: i64) -> ApiGatewayProxyResponse {
     response
 }
 
-impl<S: RoomStore> WebSocketHandler<S> {
-    pub fn new(signaling: Signaling<S>, sdk: SdkConfig) -> Self {
+impl<S: RoomStore, C: Connections> WebSocketHandler<S, C> {
+    pub fn new(signaling: Signaling<S>, connections: C) -> Self {
         Self {
             signaling,
-            sdk,
-            callback_url: None,
-            clients: Mutex::default(),
+            connections,
         }
-    }
-
-    /// Management API endpoint to post to. By default it is derived from
-    /// each event's domain and stage, which is only right when clients
-    /// connect to the `execute-api` hostname.
-    pub fn with_callback_url(mut self, url: Option<String>) -> Self {
-        self.callback_url = url.filter(|u| !u.is_empty());
-        self
     }
 
     pub fn signaling(&self) -> &Signaling<S> {
@@ -77,8 +61,8 @@ impl<S: RoomStore> WebSocketHandler<S> {
         let Some(connection) = ctx.connection_id.as_deref() else {
             return Ok(response(400));
         };
+        // `$connect` carries no body, so it falls through and sends nothing.
         let outgoing = match ctx.route_key.as_deref() {
-            Some("$connect") => return Ok(response(200)),
             Some("$disconnect") => self.signaling.disconnect(connection).await?,
             _ => match event.body.as_deref() {
                 Some(text) => self.signaling.handle_text(connection, text).await?,
@@ -86,62 +70,181 @@ impl<S: RoomStore> WebSocketHandler<S> {
             },
         };
         if !outgoing.is_empty() {
-            let client = self.client(ctx.domain_name.as_deref(), ctx.stage.as_deref())?;
-            self.deliver(&client, outgoing).await?;
+            let endpoint = gateway::endpoint_of(ctx.domain_name.as_deref(), ctx.stage.as_deref());
+            self.deliver(endpoint.as_deref(), outgoing).await?;
         }
         Ok(response(200))
     }
 
-    fn client(&self, domain: Option<&str>, stage: Option<&str>) -> Result<Client, StoreError> {
-        let endpoint = match (&self.callback_url, domain, stage) {
-            (Some(url), _, _) => url.clone(),
-            (None, Some(domain), Some(stage)) => format!("https://{domain}/{stage}"),
-            _ => {
-                return Err(StoreError::new(
-                    "event has no domain/stage; set VT_CALLBACK_URL",
-                ));
-            }
-        };
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(clients
-            .entry(endpoint.clone())
-            .or_insert_with(|| {
-                let config = aws_sdk_apigatewaymanagement::config::Builder::from(&self.sdk)
-                    .endpoint_url(endpoint)
-                    .build();
-                Client::from_conf(config)
-            })
-            .clone())
-    }
-
-    async fn deliver(&self, client: &Client, outgoing: Vec<Outgoing>) -> Result<(), StoreError> {
+    /// Posts each message. A connection that turns out to be gone is
+    /// removed from its room, and the resulting notices are delivered too.
+    async fn deliver(
+        &self,
+        endpoint: Option<&str>,
+        outgoing: Vec<Outgoing>,
+    ) -> Result<(), StoreError> {
         let mut queue = VecDeque::from(outgoing);
         while let Some(out) = queue.pop_front() {
-            let sent = client
-                .post_to_connection()
-                .connection_id(&out.to)
-                .data(Blob::new(out.msg.to_json()))
-                .send()
-                .await;
-            match sent {
-                Ok(_) => {
-                    if out.closes_connection() {
-                        let _ = client.delete_connection().connection_id(&out.to).send().await;
-                    }
+            let text = out.msg.to_json();
+            match self.connections.post(endpoint, &out.to, text).await {
+                Ok(Posted::Delivered) if out.closes_connection() => {
+                    self.connections.close(endpoint, &out.to).await?;
                 }
-                Err(err)
-                    if matches!(
-                        err.as_service_error(),
-                        Some(PostToConnectionError::GoneException(_))
-                    ) =>
-                {
-                    // The browser went away without a $disconnect reaching
-                    // us yet: clean up now and tell the rest of its room.
-                    queue.extend(self.signaling.disconnect(&out.to).await?);
-                }
+                Ok(Posted::Delivered) => {}
+                Ok(Posted::Gone) => queue.extend(self.signaling.disconnect(&out.to).await?),
+                // One undeliverable message must not starve the others.
                 Err(err) => eprintln!("videotelefono: posting to {}: {err}", out.to),
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use aws_lambda_events::apigw::ApiGatewayWebsocketProxyRequestContext;
+    use videotelefono_room::{Config, MemoryStore, protocol::ServerMsg};
+
+    use super::*;
+
+    /// Records posts and closes; connections listed in `gone` have vanished.
+    #[derive(Default)]
+    struct Fake {
+        gone: Vec<&'static str>,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl Connections for Fake {
+        async fn post(
+            &self,
+            endpoint: Option<&str>,
+            connection: &str,
+            text: String,
+        ) -> Result<Posted, StoreError> {
+            assert_eq!(endpoint, Some("https://example.test/prod"));
+            if self.gone.contains(&connection) {
+                return Ok(Posted::Gone);
+            }
+            let kind = match ServerMsg::from_json(&text).unwrap() {
+                ServerMsg::Welcome { peers, .. } => format!("welcome({})", peers.len()),
+                ServerMsg::PeerJoined { id, .. } => format!("joined({id})"),
+                ServerMsg::PeerLeft { id } => format!("left({id})"),
+                ServerMsg::Signal { from, .. } => format!("signal({from})"),
+                ServerMsg::Full { .. } => "full".to_owned(),
+                ServerMsg::Denied { .. } => "denied".to_owned(),
+            };
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{connection}<-{kind}"));
+            Ok(Posted::Delivered)
+        }
+
+        async fn close(&self, _endpoint: Option<&str>, connection: &str) -> Result<(), StoreError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{connection} closed"));
+            Ok(())
+        }
+    }
+
+    fn handler(gone: Vec<&'static str>) -> WebSocketHandler<MemoryStore, Fake> {
+        let config = Config {
+            max_peers: 2,
+            ..Config::default()
+        };
+        let fake = Fake {
+            gone,
+            ..Fake::default()
+        };
+        WebSocketHandler::new(Signaling::new(MemoryStore::default(), config), fake)
+    }
+
+    fn event(
+        route: &str,
+        connection: Option<&str>,
+        body: Option<&str>,
+    ) -> ApiGatewayWebsocketProxyRequest {
+        let mut ctx = ApiGatewayWebsocketProxyRequestContext::default();
+        ctx.route_key = Some(route.to_owned());
+        ctx.connection_id = connection.map(str::to_owned);
+        ctx.domain_name = Some("example.test".to_owned());
+        ctx.stage = Some("prod".to_owned());
+        let mut event = ApiGatewayWebsocketProxyRequest::default();
+        event.request_context = ctx;
+        event.body = body.map(str::to_owned);
+        event
+    }
+
+    async fn send(h: &WebSocketHandler<MemoryStore, Fake>, route: &str, conn: &str, body: &str) {
+        let body = (!body.is_empty()).then_some(body);
+        let response = h.handle(event(route, Some(conn), body)).await.unwrap();
+        assert_eq!(response.status_code, 200);
+    }
+
+    fn log(h: &WebSocketHandler<MemoryStore, Fake>) -> Vec<String> {
+        std::mem::take(&mut *h.connections.log.lock().unwrap())
+    }
+
+    const JOIN: &str = r#"{"type":"join","room":"r","name":"n"}"#;
+
+    #[tokio::test]
+    async fn routes_connect_messages_and_disconnect() {
+        let h = handler(vec![]);
+        send(&h, "$connect", "a", "").await;
+        assert!(log(&h).is_empty(), "connecting alone sends nothing");
+
+        send(&h, "$default", "a", JOIN).await;
+        send(&h, "$default", "b", JOIN).await;
+        assert_eq!(log(&h), ["a<-welcome(0)", "b<-welcome(1)", "a<-joined(b)"]);
+
+        send(
+            &h,
+            "$default",
+            "a",
+            r#"{"type":"signal","to":"b","data":1}"#,
+        )
+        .await;
+        send(&h, "$default", "a", "").await;
+        send(&h, "$default", "a", "garbage").await;
+        assert_eq!(log(&h), ["b<-signal(a)"]);
+
+        send(&h, "$disconnect", "a", "").await;
+        assert_eq!(log(&h), ["b<-left(a)"]);
+    }
+
+    #[tokio::test]
+    async fn refusals_close_the_connection() {
+        let h = handler(vec![]);
+        send(&h, "$default", "a", JOIN).await;
+        send(&h, "$default", "b", JOIN).await;
+        log(&h);
+        send(&h, "$default", "c", JOIN).await;
+        assert_eq!(log(&h), ["c<-full", "c closed"]);
+    }
+
+    #[tokio::test]
+    async fn a_vanished_member_is_removed_and_the_room_told() {
+        let h = handler(vec!["a"]);
+        send(&h, "$default", "a", JOIN).await;
+        // The welcome could not be delivered, so "a" no longer holds a seat.
+        assert!(log(&h).is_empty());
+        assert_eq!(h.signaling().store().room_of("a").await.unwrap(), None);
+
+        let h = handler(vec!["b"]);
+        send(&h, "$default", "a", JOIN).await;
+        send(&h, "$default", "b", JOIN).await;
+        assert_eq!(log(&h), ["a<-welcome(0)", "a<-joined(b)", "a<-left(b)"]);
+    }
+
+    #[tokio::test]
+    async fn events_without_a_connection_id_are_rejected() {
+        let h = handler(vec![]);
+        let response = h.handle(event("$default", None, Some(JOIN))).await.unwrap();
+        assert_eq!(response.status_code, 400);
+        assert!(log(&h).is_empty());
     }
 }

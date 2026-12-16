@@ -159,4 +159,70 @@ mod tests {
         );
         assert!(gateway(None).resolve(None).is_err());
     }
+
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use aws_sdk_apigatewaymanagement::config::{
+        BehaviorVersion, Credentials, Region, SharedCredentialsProvider,
+    };
+    use axum::{
+        Router,
+        http::{Method, StatusCode, Uri},
+    };
+
+    /// A stand-in for the API Gateway management API: connection "gone"
+    /// has disconnected, "broken" fails; requests are logged.
+    async fn fake_management_api() -> (String, Arc<StdMutex<Vec<String>>>) {
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let seen = log.clone();
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let seen = seen.clone();
+            async move {
+                let path = uri.path().replace("%40", "@");
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, kind) = match path.rsplit('/').next() {
+                    Some("gone") => (StatusCode::GONE, "GoneException"),
+                    Some("broken") => (StatusCode::FORBIDDEN, "ForbiddenException"),
+                    _ => (StatusCode::OK, ""),
+                };
+                (status, [("x-amzn-errortype", kind)], "{}")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, log)
+    }
+
+    fn local_gateway(url: &str) -> Gateway {
+        let credentials = Credentials::new("test", "test", None, None, "test");
+        let sdk = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("eu-west-1"))
+            .credentials_provider(SharedCredentialsProvider::new(credentials))
+            .build();
+        Gateway::new(sdk).with_callback_url(Some(url.to_owned()))
+    }
+
+    #[tokio::test]
+    async fn posts_report_delivery_disconnection_and_failure() {
+        let (url, log) = fake_management_api().await;
+        let gateway = local_gateway(&url);
+        let post = |id: &'static str| gateway.post(None, id, "{}".to_owned());
+        assert_eq!(post("abc").await.unwrap(), Posted::Delivered);
+        assert_eq!(post("gone").await.unwrap(), Posted::Gone);
+        assert!(post("broken").await.is_err());
+        gateway.close(None, "abc").await.unwrap();
+        gateway.close(None, "broken").await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "POST /@connections/abc",
+                "POST /@connections/gone",
+                "POST /@connections/broken",
+                "DELETE /@connections/abc",
+                "DELETE /@connections/broken",
+            ]
+        );
+    }
 }

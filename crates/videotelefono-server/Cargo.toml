@@ -24,6 +24,7 @@ cli = [
     "dep:axum-server",
     "dep:rcgen",
     "dep:if-addrs",
+    "dep:qrcode",
     "dep:videotelefono-web",
     "tokio/rt-multi-thread",
     "tokio/macros",
@@ -47,6 +48,7 @@ axum-server = { version = "0.9.2", features = ["tls-rustls"], optional = true }
 rcgen = { version = "0.14.12", optional = true }
 if-addrs = { version = "0.16.0", optional = true }
 aws-config = { workspace = true, optional = true }
+qrcode = { version = "0.15", default-features = false, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

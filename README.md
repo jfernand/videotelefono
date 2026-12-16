@@ -96,7 +96,7 @@ fill in a secret does not silently run without authentication.
 
 ```sh
 cargo test --workspace --all-features          # unit, model and WebSocket tests
-cargo mutants -j 1                              # mutation testing (.cargo/mutants.toml)
+CARGO_BUILD_BUILD_DIR=target/mutants-build cargo mutants -j 1   # mutation testing
 cd fuzz && cargo +nightly fuzz run signaling    # also: client_msg, names, ticket
 ```
 

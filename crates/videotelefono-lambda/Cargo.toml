@@ -26,3 +26,4 @@ serde_json.workspace = true
 
 [dev-dependencies]
 videotelefono-room = { workspace = true, features = ["memory"] }
+axum = { workspace = true, features = ["tokio", "http1"] }

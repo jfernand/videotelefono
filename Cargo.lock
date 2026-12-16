@@ -1752,6 +1752,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
+
+[[package]]
 name = "query_map"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2608,6 +2614,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-apigatewaymanagement",
  "aws_lambda_events",
+ "axum",
  "lambda_runtime",
  "serde_json",
  "tokio",
@@ -2649,6 +2656,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "if-addrs",
+ "qrcode",
  "rcgen",
  "serde_json",
  "tempfile",

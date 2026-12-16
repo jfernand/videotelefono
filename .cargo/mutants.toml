@@ -1,5 +1,11 @@
-# cargo mutants configuration. Run `cargo mutants -j 1` (jobs share one
-# target directory on machines that set CARGO_TARGET_DIR, so stay serial).
+# cargo mutants configuration. Run with a build directory of its own:
+#
+#     CARGO_BUILD_BUILD_DIR=target/mutants-build cargo mutants -j 1
+#
+# A shared `build.build-dir` (e.g. set globally in ~/.cargo/config.toml)
+# is keyed by package, not by checkout, so mutated builds of cargo-mutants'
+# scratch copy would overwrite this checkout's artifacts and a later
+# `cargo test` could run a stale mutant.
 test_workspace = true
 additional_cargo_args = ["--all-features"]
 exclude_globs = [

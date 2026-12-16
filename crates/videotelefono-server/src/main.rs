@@ -16,6 +16,7 @@ use axum::Router;
 use axum_server::tls_rustls::RustlsAcceptor;
 use videotelefono_room::{RoomStore, Signaling, env};
 
+mod qr;
 mod tls;
 
 const DEFAULT_PORT: u16 = 8443;
@@ -64,6 +65,11 @@ async fn serve<S: RoomStore + 'static>(port: u16, signaling: Signaling<S>) -> Re
 
     if std::env::var("VT_TLS").is_ok_and(|v| v == "off") {
         println!("videotelefono is serving plain HTTP on port {port} (VT_TLS=off).");
+        print_join_qr(
+            tls::lan_ips()
+                .first()
+                .map(|ip| format!("http://{ip}:{port}")),
+        );
         let listener = tokio::net::TcpListener::bind(addr).await?;
         axum::serve(listener, app).await?;
         return Ok(());
@@ -78,9 +84,20 @@ async fn serve<S: RoomStore + 'static>(port: u16, signaling: Signaling<S>) -> Re
         println!("  https://{ip}:{port}");
     }
     println!("The certificate is self-signed: accept the browser warning once.");
+    print_join_qr(lan_ips.first().map(|ip| format!("https://{ip}:{port}")));
     axum_server::bind(addr)
         .acceptor(RustlsAcceptor::new(tls_config).acceptor(tls::RedirectPlainHttp))
         .serve(app.into_make_service())
         .await?;
     Ok(())
+}
+
+/// Prints a scannable code for the first LAN address, if there is one.
+fn print_join_qr(url: Option<String>) {
+    let Some(url) = url else {
+        return;
+    };
+    if let Some(image) = qr::render(&url) {
+        println!("\nScan to join from a phone on this network ({url}):\n{image}");
+    }
 }

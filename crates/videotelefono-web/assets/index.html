@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>videotelefono</title>
+  <script type="module" src="video-call.js"></script>
+  <style>
+    /* The page and the component both follow the system light/dark setting. */
+    :root { color-scheme: light dark; }
+    html, body { height: 100%; margin: 0; background: light-dark(#f4f4f5, #14161a); color: light-dark(#18181b, #e8e8ea); font-family: system-ui, sans-serif; }
+    [hidden] { display: none !important; }
+    #lobby { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; }
+    #lobby h1 { font-weight: 500; margin: 0; }
+    form { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    input, button {
+      font: inherit; color: inherit; padding: 8px 14px;
+      border: 1px solid light-dark(#d4d4d8, #3a3e47); border-radius: 6px; background: light-dark(#e4e4e7, #23262d);
+    }
+    button { cursor: pointer; background: #2f7a50; border-color: #2f7a50; color: #fff; }
+    video-call { height: 100%; }
+  </style>
+</head>
+<body>
+  <main id="lobby">
+    <h1>videotelefono</h1>
+    <form id="join">
+      <input id="name" maxlength="32" placeholder="Your name" autocomplete="off" autofocus>
+      <input id="room" maxlength="64" placeholder="Room" autocomplete="off">
+      <button type="submit">Join</button>
+    </form>
+  </main>
+
+  <script type="module">
+    const lobby = document.getElementById('lobby');
+    const name = document.getElementById('name');
+    const room = document.getElementById('room');
+    const params = new URLSearchParams(location.search);
+    name.value = localStorage.getItem('name') || '';
+    room.value = params.get('room') || 'default';
+
+    document.getElementById('join').addEventListener('submit', (event) => {
+      event.preventDefault();
+      localStorage.setItem('name', name.value.trim());
+      const roomName = room.value.trim() || 'default';
+      params.set('room', roomName);
+      history.replaceState(null, '', `?${params}`);
+
+      const call = document.createElement('video-call');
+      call.setAttribute('name', name.value.trim());
+      call.setAttribute('room', roomName);
+      call.addEventListener('vc-left', () => {
+        call.remove();
+        lobby.hidden = false;
+      });
+      lobby.hidden = true;
+      document.body.append(call);
+    });
+  </script>
+</body>
+</html>

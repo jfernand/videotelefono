@@ -1,14 +1,25 @@
-[package]
-name = "videotelefono"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+authors = ["javier"]
+keywords = ["webrtc", "video", "conferencing", "signaling"]
+categories = ["multimedia", "network-programming", "web-programming"]
 
-[dependencies]
-axum = { version = "0.8.9", features = ["ws"] }
-axum-server = { version = "0.9.2", features = ["tls-rustls"] }
-futures-util = { version = "0.3.34", features = ["sink"] }
-if-addrs = "0.16.0"
-rcgen = "0.14.12"
+[workspace.dependencies]
+videotelefono-protocol = { path = "crates/videotelefono-protocol", version = "0.1.0" }
+videotelefono-room = { path = "crates/videotelefono-room", version = "0.1.0", default-features = false }
+videotelefono-web = { path = "crates/videotelefono-web", version = "0.1.0" }
+
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = "1.54.2"
+axum = { version = "0.8.9", default-features = false }
+futures-util = { version = "0.3.34", default-features = false }
+aws-config = "1.15.0"
+aws-sdk-dynamodb = "1.144.0"

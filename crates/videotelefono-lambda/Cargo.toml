@@ -1,0 +1,24 @@
+[package]
+name = "videotelefono-lambda"
+description = "AWS Lambda signaling for videotelefono behind an API Gateway WebSocket API, with rooms in DynamoDB"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "videotelefono-lambda"
+path = "src/main.rs"
+
+[dependencies]
+videotelefono-room = { workspace = true, features = ["dynamodb", "env"] }
+aws-config = { workspace = true, features = ["behavior-version-latest"] }
+aws-sdk-apigatewaymanagement = "1.127.0"
+aws_lambda_events = { version = "1.2.1", default-features = false, features = ["apigw"] }
+lambda_runtime = "1.5.0"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+serde_json.workspace = true

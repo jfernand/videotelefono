@@ -1,0 +1,21 @@
+[package]
+name = "videotelefono-web"
+description = "The <video-call> WebRTC web component and standalone page for videotelefono, embedded as static assets"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+## An axum `Router` serving the assets.
+axum = ["dep:axum"]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

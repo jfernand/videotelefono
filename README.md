@@ -110,6 +110,20 @@ VT_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 \
     cargo test -p videotelefono-room --features dynamodb --test dynamodb -- --ignored
 ```
 
+Those tests force each race (a join overtaken by a leave or another join, a
+leave or ping overtaken by a leave) with an SDK interceptor that runs the
+other operation just before the first commit is sent. With DynamoDB Local
+running, the store can be mutation-tested too:
+
+```sh
+VT_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 CARGO_BUILD_BUILD_DIR=target/mutants-build \
+    cargo mutants -j 1 --test-package videotelefono-room \
+    -f crates/videotelefono-room/src/dynamodb.rs -- -- --include-ignored
+```
+
+(`.cargo/mutants.toml` excludes that file by default; drop the exclusion
+for this run.)
+
 ## Limits
 
 - Mesh: each participant uploads one stream per other participant, so 5 is

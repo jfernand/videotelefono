@@ -11,6 +11,6 @@ additional_cargo_args = ["--all-features"]
 exclude_globs = [
     # Process entry points: wiring only, exercised by running the binaries.
     "crates/*/src/main.rs",
-    # Needs a DynamoDB endpoint; covered by tests/dynamodb.rs (--ignored).
+    # Needs a DynamoDB endpoint; see "Testing" in README.md to include it.
     "crates/videotelefono-room/src/dynamodb.rs",
 ]

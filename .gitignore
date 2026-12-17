@@ -1,3 +1,5 @@
 /target
 /cert
 mutants.out*/
+loadtest/.cache/
+loadtest/results/

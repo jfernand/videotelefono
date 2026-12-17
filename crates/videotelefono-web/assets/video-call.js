@@ -85,6 +85,8 @@ const EVENTS = {
 const RECONNECT_DELAY_MS = 2000;
 // Under API Gateway's 10-minute idle timeout for WebSockets.
 const KEEPALIVE_MS = 60_000;
+// A connection still not up this long after negotiating gets an ICE restart.
+const STUCK_MS = 10_000;
 
 const STYLE = `
 :host {
@@ -419,7 +421,7 @@ class Session {
   onServerMessage(msg) {
     const handlers = {
       welcome: () => this.onWelcome(msg),
-      'peer-joined': () => this.addPeer(msg.id, msg.name),
+      'peer-joined': () => this.expectPeer(msg.id, msg.name),
       'peer-left': () => this.removePeer(msg.id),
       signal: () => this.queueSignal(msg),
       full: () => this.endWith('full', { max: msg.max }),
@@ -438,11 +440,23 @@ class Session {
     if (this.status?.key === 'reconnecting') this.setStatus(null);
     this.refreshLabels();
     this.host.emit('vc-joined', { id: msg.id, name: msg.name });
-    for (const peer of msg.peers) this.addPeer(peer.id, peer.name);
+    // The newcomer makes every offer; members answer (see addPeer).
+    for (const peer of msg.peers) this.addPeer(peer.id, peer.name, { offering: true });
+  }
+
+  /** Someone joined: they will send us an offer. */
+  expectPeer(id, name) {
+    const peer = this.peers.get(id);
+    if (peer) peer.name = name;
+    else this.addPeer(id, name, { offering: false });
   }
 
   /** One signal at a time per peer; handling each is async. */
   queueSignal(msg) {
+    // An offer may overtake the news that its sender joined.
+    if (!this.peers.has(msg.from) && msg.data?.description?.type === 'offer') {
+      this.addPeer(msg.from, '', { offering: false });
+    }
     const peer = this.peers.get(msg.from);
     if (!peer) return;
     peer.queue = peer.queue
@@ -462,8 +476,15 @@ class Session {
   }
 
   // --- peer connections (WebRTC "perfect negotiation") ------------------------
+  //
+  // When someone joins, only they make offers: if both sides offered at
+  // once, the polite side would roll its offer back, and Chrome then never
+  // gathers ICE candidates for that connection, which stays "new" forever.
+  // So members add their media only once the newcomer's offer has arrived.
+  // Later renegotiation (screen share) can still collide; perfect
+  // negotiation resolves that, and by then ICE is already running.
 
-  addPeer(id, name) {
+  addPeer(id, name, { offering }) {
     if (this.peers.has(id) || this.ended) return;
     const pc = new RTCPeerConnection({ iceServers: this.iceServers });
     const peer = {
@@ -476,19 +497,47 @@ class Session {
       queue: Promise.resolve(),
       screenId: null, // which of the peer's streams is its screen share
       screenSenders: [],
+      sending: false, // our media is attached to this connection
+      watchdog: null,
     };
     this.peers.set(id, peer);
     this.wirePeer(peer);
+    if (offering) this.attachMedia(peer, { receiveAnyway: true });
+  }
 
-    if (this.cameraStream) {
-      for (const track of this.cameraStream.getTracks()) pc.addTrack(track, this.cameraStream);
+  /**
+   * Adds our camera (and screen) to a connection. With nothing to send, an
+   * offering side still asks to receive, or no offer would ever be made.
+   */
+  attachMedia(peer, { receiveAnyway }) {
+    peer.sending = true;
+    const tracks = this.cameraStream?.getTracks() ?? [];
+    for (const track of tracks) peer.pc.addTrack(track, this.cameraStream);
+    if (receiveAnyway) {
+      for (const kind of ['audio', 'video']) {
+        if (!tracks.some((track) => track.kind === kind)) {
+          peer.pc.addTransceiver(kind, { direction: 'recvonly' });
+        }
+      }
     }
     if (this.screenStream) this.sendScreenTo(peer);
+  }
+
+  /** Restarts ICE on a connection that negotiated but never came up. */
+  checkStuck(peer) {
+    const { pc } = peer;
+    if (pc.connectionState === 'connected' || pc.signalingState === 'closed') {
+      clearInterval(peer.watchdog);
+      return;
+    }
+    // One side restarts, so the two restarts cannot collide.
+    if (!peer.polite && pc.signalingState === 'stable' && pc.remoteDescription) pc.restartIce();
   }
 
   wirePeer(peer) {
     const { pc, id } = peer;
     pc.onnegotiationneeded = () => this.offer(peer);
+    peer.watchdog = setInterval(() => this.checkStuck(peer), STUCK_MS);
     pc.onicecandidate = ({ candidate }) => this.sendSignal(id, { candidate });
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed') pc.restartIce();
@@ -524,6 +573,8 @@ class Session {
       if (peer.ignoreOffer) return;
       await pc.setRemoteDescription(description);
       if (description.type === 'offer') {
+        // Adding tracks now reuses the offer's transceivers: no new offer.
+        if (!peer.sending) this.attachMedia(peer, { receiveAnyway: false });
         await pc.setLocalDescription();
         this.sendSignal(peer.id, { description: pc.localDescription });
       }
@@ -544,6 +595,7 @@ class Session {
   removePeer(id) {
     const peer = this.peers.get(id);
     if (!peer) return;
+    clearInterval(peer.watchdog);
     peer.pc.close();
     this.peers.delete(id);
     for (const tile of [...this.ui.grid.querySelectorAll(`[data-peer="${CSS.escape(id)}"]`)]) {
@@ -584,7 +636,8 @@ class Session {
     // Fires when sharing is stopped from the browser's own UI.
     stream.getVideoTracks()[0]?.addEventListener('ended', () => this.stopScreen({ notify: true }));
     this.addTile('local-screen', stream, 'yourScreen', ['local', 'screen']);
-    for (const peer of this.peers.values()) this.sendScreenTo(peer);
+    // Members not yet answered get the screen along with their camera.
+    for (const peer of this.peers.values()) if (peer.sending) this.sendScreenTo(peer);
     this.updateButtons();
   }
 

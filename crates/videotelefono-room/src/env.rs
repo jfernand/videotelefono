@@ -3,7 +3,7 @@
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `VT_MAX_PEERS` | Room capacity (default 5) |
+//! | `VT_MAX_PEERS` | Room capacity (default 8) |
 //! | `VT_TICKET_SECRET` | Joins need a ticket signed with this secret ([`TicketAuthorizer`]), at least 16 bytes. Unset: anyone may join |
 //! | `VT_STUN_URLS` | Comma-separated `stun:` URLs |
 //! | `VT_TURN_URLS` | Comma-separated `turn:`/`turns:` URLs; requires `VT_TURN_SECRET` and `VT_TICKET_SECRET` |

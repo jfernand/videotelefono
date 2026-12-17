@@ -88,6 +88,27 @@ const KEEPALIVE_MS = 60_000;
 // A connection still not up this long after negotiating gets an ICE restart.
 const STUCK_MS = 10_000;
 
+// In a mesh every participant uploads one copy of each video per other
+// participant, so as the room grows each copy gets a smaller share of the
+// uplink, then a lower resolution and frame rate.
+const MESH_UPLOAD_KBPS = 2500;
+const MIN_STREAM_KBPS = 150;
+
+/** Sender limits for camera video when sending to `others` participants. */
+export function cameraBudget(others) {
+  const kbps = Math.max(MIN_STREAM_KBPS, Math.floor(MESH_UPLOAD_KBPS / Math.max(1, others)));
+  if (kbps >= 800) return { maxBitrate: kbps * 1000, scaleResolutionDownBy: 1, maxFramerate: 30 };
+  if (kbps >= 450) return { maxBitrate: kbps * 1000, scaleResolutionDownBy: 1.333, maxFramerate: 30 };
+  if (kbps >= 250) return { maxBitrate: kbps * 1000, scaleResolutionDownBy: 2, maxFramerate: 24 };
+  return { maxBitrate: kbps * 1000, scaleResolutionDownBy: 2.666, maxFramerate: 15 };
+}
+
+/** Screen shares keep full resolution (text must stay legible) and give up frame rate. */
+export function screenBudget(others) {
+  const kbps = Math.max(MIN_STREAM_KBPS * 2, Math.floor(MESH_UPLOAD_KBPS / Math.max(1, others)));
+  return { maxBitrate: kbps * 1000, scaleResolutionDownBy: 1, maxFramerate: others > 3 ? 5 : 15 };
+}
+
 const STYLE = `
 :host {
   color-scheme: inherit;
@@ -521,6 +542,26 @@ class Session {
       }
     }
     if (this.screenStream) this.sendScreenTo(peer);
+    this.applyBudgets();
+  }
+
+  /** Re-divides the uplink among all connections after the room changed. */
+  applyBudgets() {
+    const others = this.peers.size;
+    for (const peer of this.peers.values()) {
+      for (const sender of peer.pc.getSenders()) {
+        if (sender.track?.kind !== 'video') continue;
+        const isScreen = peer.screenSenders.includes(sender);
+        this.limitSender(sender, isScreen ? screenBudget(others) : cameraBudget(others));
+      }
+    }
+  }
+
+  limitSender(sender, budget) {
+    const params = sender.getParameters();
+    if (!params.encodings?.length) return; // not negotiated yet; applied again later
+    params.encodings = params.encodings.map((encoding) => ({ ...encoding, ...budget }));
+    sender.setParameters(params).catch(() => {}); // e.g. mid-negotiation; next change retries
   }
 
   /** Restarts ICE on a connection that negotiated but never came up. */
@@ -541,6 +582,7 @@ class Session {
     pc.onicecandidate = ({ candidate }) => this.sendSignal(id, { candidate });
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed') pc.restartIce();
+      if (pc.connectionState === 'connected') this.applyBudgets();
     };
     pc.ontrack = ({ streams }) => {
       const stream = streams[0];
@@ -598,6 +640,7 @@ class Session {
     clearInterval(peer.watchdog);
     peer.pc.close();
     this.peers.delete(id);
+    this.applyBudgets();
     for (const tile of [...this.ui.grid.querySelectorAll(`[data-peer="${CSS.escape(id)}"]`)]) {
       this.removeTile(tile.id);
     }
@@ -638,6 +681,7 @@ class Session {
     this.addTile('local-screen', stream, 'yourScreen', ['local', 'screen']);
     // Members not yet answered get the screen along with their camera.
     for (const peer of this.peers.values()) if (peer.sending) this.sendScreenTo(peer);
+    this.applyBudgets();
     this.updateButtons();
   }
 

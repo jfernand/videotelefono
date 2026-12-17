@@ -4,7 +4,7 @@ use videotelefono_protocol::IceServer;
 
 use crate::{AllowAll, Authorizer};
 
-pub const DEFAULT_MAX_PEERS: usize = 5;
+pub const DEFAULT_MAX_PEERS: usize = 8;
 
 /// Supplies the ICE servers a newly joined peer should use.
 pub trait IceProvider: Send + Sync {

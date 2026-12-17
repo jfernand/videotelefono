@@ -1,7 +1,8 @@
 # videotelefono
 
 Small private video calls in the browser: video, audio with echo
-cancellation, and screen sharing, for up to 5 people per room. Browsers
+cancellation, and screen sharing, for small rooms (8 people by default,
+set with `VT_MAX_PEERS`). Browsers
 connect to each other directly over WebRTC (a full mesh); the backend only
 relays the connection-setup messages ("signaling") and never sees media.
 
@@ -77,7 +78,7 @@ in the header of
 
 | Variable | Meaning |
 |---|---|
-| `VT_MAX_PEERS` | Room capacity (default 5) |
+| `VT_MAX_PEERS` | Room capacity (default 8) |
 | `VT_TICKET_SECRET` | Require join tickets signed with this secret (at least 16 bytes). Unset: anyone may join |
 | `VT_STUN_URLS` | Comma-separated `stun:` URLs |
 | `VT_TURN_URLS`, `VT_TURN_SECRET`, `VT_TURN_TTL_SECS` | TURN relay with coturn-style shared-secret credentials; requires `VT_TICKET_SECRET` |
@@ -126,8 +127,11 @@ for this run.)
 
 ## Limits
 
-- Mesh: each participant uploads one stream per other participant, so 5 is
-  the practical ceiling.
+- Mesh: each participant uploads one stream per other participant. The
+  component splits a 2.5 Mbps uplink across them, so quality steps down as
+  the room grows: full 480p up to 4 people, 360p at 5–6, 240p at 7–12, then
+  180p at 15 fps. Screen shares keep full resolution and drop frame rate.
+  The room cap (`VT_MAX_PEERS`) decides where that stops.
 - With the DynamoDB store, a member that stops pinging loses its seat after
   5 minutes (`DynamoStore::with_ttl`); the component pings every minute.
 - API Gateway closes WebSockets after 2 hours; the component reconnects

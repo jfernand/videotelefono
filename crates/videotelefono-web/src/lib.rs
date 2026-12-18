@@ -6,6 +6,10 @@
 //! `<script type="module">`. Its attributes, events, CSS custom properties
 //! and parts are documented at the top of the file.
 //!
+//! [`PRESENCE_JS`] is a UI-less ES module reporting who is online in a
+//! presence space, live; its options and events are documented at the top
+//! of the file.
+//!
 //! [`INDEX_HTML`] is a minimal standalone page (name + room lobby) around
 //! the component; it expects the module at `video-call.js` next to it and
 //! signaling at `/ws` on the same host.
@@ -16,6 +20,9 @@
 
 /// The `<video-call>` ES module.
 pub const VIDEO_CALL_JS: &str = include_str!("../assets/video-call.js");
+
+/// The `Presence` ES module.
+pub const PRESENCE_JS: &str = include_str!("../assets/presence.js");
 
 /// A standalone page that loads `video-call.js` from the same directory.
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -29,12 +36,18 @@ mod axum_routes {
 
     use super::*;
 
-    /// Serves only `/video-call.js`, for embedding the component.
+    /// Serves only the modules, `/video-call.js` and `/presence.js`, for
+    /// embedding.
     pub fn component_router() -> Router {
-        Router::new().route(
-            "/video-call.js",
-            get(|| async { ([(header::CONTENT_TYPE, JS_CONTENT_TYPE)], VIDEO_CALL_JS) }),
-        )
+        Router::new()
+            .route(
+                "/video-call.js",
+                get(|| async { ([(header::CONTENT_TYPE, JS_CONTENT_TYPE)], VIDEO_CALL_JS) }),
+            )
+            .route(
+                "/presence.js",
+                get(|| async { ([(header::CONTENT_TYPE, JS_CONTENT_TYPE)], PRESENCE_JS) }),
+            )
     }
 
     /// Serves the standalone page at `/` and the component at
@@ -57,6 +70,7 @@ mod tests {
     #[test]
     fn assets_are_the_component_and_a_page_that_loads_it() {
         assert!(VIDEO_CALL_JS.contains("customElements.define('video-call'"));
+        assert!(PRESENCE_JS.contains("export class Presence extends EventTarget"));
         assert!(INDEX_HTML.contains(r#"<script type="module" src="video-call.js">"#));
     }
 
@@ -98,11 +112,14 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn component_router_serves_only_the_component() {
+        async fn component_router_serves_only_the_modules() {
             assert_eq!(
                 get(component_router(), "/video-call.js").await.2,
                 VIDEO_CALL_JS
             );
+            let (status, kind, body) = get(component_router(), "/presence.js").await;
+            assert_eq!((status, kind.as_str()), (StatusCode::OK, JS_CONTENT_TYPE));
+            assert_eq!(body, PRESENCE_JS);
             assert_eq!(get(component_router(), "/").await.0, StatusCode::NOT_FOUND);
         }
     }

@@ -7,11 +7,14 @@ use aws_sdk_dynamodb::{
     Client,
     error::SdkError,
     operation::transact_write_items::TransactWriteItemsError,
-    types::{AttributeValue, Delete, Put, TransactWriteItem, Update},
+    types::{
+        AttributeValue, Delete, Put, ReturnValue, ReturnValuesOnConditionCheckFailure,
+        TransactWriteItem, Update,
+    },
 };
 use videotelefono_protocol::{PeerInfo, RoomId};
 
-use crate::{JoinOutcome, Left, RoomStore, StoreError};
+use crate::{JoinOutcome, Left, Member, Ring, RingStart, RoomStore, StoreError};
 
 const META: &str = "#meta";
 const PEER: &str = "#peer";
@@ -30,8 +33,9 @@ type TransactError = Box<SdkError<TransactWriteItemsError>>;
 /// | pk | sk | attributes |
 /// |---|---|---|
 /// | `room#<room>` | `#meta` | `v`: version, `expires` |
-/// | `room#<room>` | `peer#<peer>` | `name`, `expires` |
+/// | `room#<room>` | `peer#<peer>` | `name`, `expires`, `where` (presence) |
 /// | `peer#<peer>` | `#peer` | `room`, `expires` |
+/// | `ring#<room>` | `from#<caller>` | `id`, `to`, `callRoom`, `deadline`, `started`, `open`, `expires` |
 ///
 /// Every join and leave bumps the room's version, and a join commits only
 /// if the version is still the one it read. So the capacity check holds
@@ -67,6 +71,28 @@ fn member_sk(peer: &str) -> String {
 
 fn peer_pk(peer: &str) -> String {
     format!("peer#{peer}")
+}
+
+fn ring_pk(room: &str) -> String {
+    format!("ring#{room}")
+}
+
+fn caller_sk(from: &str) -> String {
+    format!("from#{from}")
+}
+
+/// Kept a minute past its deadline, for the gap between rings.
+const RING_KEEP_SECS: u64 = 60;
+
+fn ring_of(item: &Item, room: &str, from: &str) -> Option<Ring> {
+    Some(Ring {
+        id: text(item, "id")?.to_owned(),
+        room: room.to_owned(),
+        from: from.to_owned(),
+        to: text(item, "to")?.to_owned(),
+        call_room: text(item, "callRoom").map(str::to_owned),
+        deadline: number(item, "deadline")?,
+    })
 }
 
 fn unix_now() -> u64 {
@@ -120,7 +146,7 @@ fn is_contention(code: &str) -> bool {
 struct RoomSnapshot {
     version: Option<u64>,
     /// Unexpired members.
-    members: Vec<PeerInfo>,
+    members: Vec<Member>,
 }
 
 impl RoomSnapshot {
@@ -140,14 +166,15 @@ impl RoomSnapshot {
     }
 }
 
-fn member(item: &Item, sk: &str, now: u64) -> Option<PeerInfo> {
+fn member(item: &Item, sk: &str, now: u64) -> Option<Member> {
     let id = sk.strip_prefix("peer#")?;
     if number(item, "expires").is_some_and(|expires| expires <= now) {
         return None;
     }
-    Some(PeerInfo {
+    Some(Member {
         id: id.to_owned(),
         name: text(item, "name").unwrap_or_default().to_owned(),
+        place: text(item, "where").unwrap_or_default().to_owned(),
     })
 }
 
@@ -308,7 +335,14 @@ impl DynamoStore {
             put(self.put_member(room, peer, name)?),
         ];
         let Err(err) = self.transact(items).await else {
-            return Ok(Attempt::Done(JoinOutcome::Joined { others: members }));
+            let others = members
+                .into_iter()
+                .map(|m| PeerInfo {
+                    id: m.id,
+                    name: m.name,
+                })
+                .collect();
+            return Ok(Attempt::Done(JoinOutcome::Joined { others }));
         };
         match cancellation_codes(&err).as_deref() {
             // The peer item already exists: this connection is in a room.
@@ -413,6 +447,138 @@ impl RoomStore for DynamoStore {
             Err(err) => Err(StoreError::new(err)),
         }
     }
+
+    async fn set_place(&self, peer: &str, place: &str) -> Result<Option<RoomId>, StoreError> {
+        let Some(room) = self.room_of(peer).await? else {
+            return Ok(None);
+        };
+        let sent = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", s(room_pk(&room)))
+            .key("sk", s(member_sk(peer)))
+            .update_expression("SET #w = :w")
+            .condition_expression("attribute_exists(pk)")
+            .expression_attribute_names("#w", "where")
+            .expression_attribute_values(":w", s(place))
+            .send()
+            .await;
+        match sent {
+            Ok(_) => Ok(Some(room)),
+            // Left in the meantime.
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_conditional_check_failed_exception()) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(StoreError::new(err)),
+        }
+    }
+
+    async fn members(&self, room: &str) -> Result<Vec<Member>, StoreError> {
+        Ok(self.snapshot(room).await?.members)
+    }
+
+    async fn start_ring(
+        &self,
+        ring: &Ring,
+        now: u64,
+        min_gap: u64,
+    ) -> Result<RingStart, StoreError> {
+        let mut put = self
+            .client
+            .put_item()
+            .table_name(&self.table)
+            .item("pk", s(ring_pk(&ring.room)))
+            .item("sk", s(caller_sk(&ring.from)))
+            .item("id", s(&ring.id))
+            .item("to", s(&ring.to))
+            .item("deadline", n(ring.deadline))
+            .item("started", n(now))
+            .item("open", AttributeValue::Bool(true))
+            .item("expires", n(ring.deadline + RING_KEEP_SECS))
+            .condition_expression(
+                "attribute_not_exists(pk) OR \
+                 ((#open = :false OR #deadline <= :now) AND #started <= :gap_ago)",
+            )
+            .expression_attribute_names("#open", "open")
+            .expression_attribute_names("#deadline", "deadline")
+            .expression_attribute_names("#started", "started")
+            .expression_attribute_values(":false", AttributeValue::Bool(false))
+            .expression_attribute_values(":now", n(now))
+            .expression_attribute_values(":gap_ago", n(now.saturating_sub(min_gap)))
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld);
+        if let Some(room) = &ring.call_room {
+            put = put.item("callRoom", s(room));
+        }
+        let err = match put.send().await {
+            Ok(_) => return Ok(RingStart::Started),
+            Err(err) => err,
+        };
+        let Some(old) = err.as_service_error().and_then(|e| {
+            match e {
+            aws_sdk_dynamodb::operation::put_item::PutItemError::ConditionalCheckFailedException(
+                failed,
+            ) => failed.item(),
+            _ => None,
+        }
+        }) else {
+            return Err(StoreError::new(err));
+        };
+        let open = matches!(old.get("open"), Some(AttributeValue::Bool(true)));
+        let ringing = open && number(old, "deadline").is_some_and(|d| d > now);
+        Ok(if ringing {
+            RingStart::Busy
+        } else {
+            RingStart::TooSoon
+        })
+    }
+
+    async fn end_ring(
+        &self,
+        room: &str,
+        from: &str,
+        id: &str,
+        callee: Option<&str>,
+        now: u64,
+    ) -> Result<Option<Ring>, StoreError> {
+        let mut condition = "#open = :true AND #id = :id AND #deadline > :now".to_owned();
+        let mut update = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", s(ring_pk(room)))
+            .key("sk", s(caller_sk(from)))
+            .update_expression("SET #open = :false")
+            .expression_attribute_names("#open", "open")
+            .expression_attribute_names("#id", "id")
+            .expression_attribute_names("#deadline", "deadline")
+            .expression_attribute_values(":true", AttributeValue::Bool(true))
+            .expression_attribute_values(":false", AttributeValue::Bool(false))
+            .expression_attribute_values(":id", s(id))
+            .expression_attribute_values(":now", n(now))
+            .return_values(ReturnValue::AllNew);
+        if let Some(callee) = callee {
+            condition.push_str(" AND #to = :to");
+            update = update
+                .expression_attribute_names("#to", "to")
+                .expression_attribute_values(":to", s(callee));
+        }
+        match update.condition_expression(condition).send().await {
+            Ok(out) => Ok(out.attributes().and_then(|item| ring_of(item, room, from))),
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_conditional_check_failed_exception()) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(StoreError::new(err)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -433,6 +599,7 @@ mod tests {
             item(&[
                 ("sk", s("peer#live")),
                 ("name", s("Ana")),
+                ("where", s("/plan")),
                 ("expires", n(101)),
             ]),
             item(&[
@@ -446,13 +613,15 @@ mod tests {
         ];
         let snapshot = RoomSnapshot::read(items, 100);
         assert_eq!(snapshot.version, Some(7));
-        let ana = PeerInfo {
+        let ana = Member {
             id: "live".into(),
             name: "Ana".into(),
+            place: "/plan".into(),
         };
-        let eternal = PeerInfo {
+        let eternal = Member {
             id: "eternal".into(),
             name: String::new(),
+            place: String::new(),
         };
         assert_eq!(snapshot.members, vec![ana, eternal]);
         assert_eq!(RoomSnapshot::read(Vec::new(), 100).version, None);

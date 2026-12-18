@@ -139,11 +139,16 @@ fn new_peer_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Whether a join succeeded: a welcome only ever goes to the joiner.
-fn welcomed(outgoing: &[Outgoing]) -> bool {
-    outgoing
-        .iter()
-        .any(|out| matches!(out.msg, ServerMsg::Welcome { .. }))
+/// Whether `id` was just admitted: to a call (its welcome) or to a
+/// presence space (a member list addressed to it).
+fn admitted(id: &str, outgoing: &[Outgoing]) -> bool {
+    outgoing.iter().any(|out| {
+        out.to == id
+            && matches!(
+                out.msg,
+                ServerMsg::Welcome { .. } | ServerMsg::Presence { .. }
+            )
+    })
 }
 
 async fn connection<S: RoomStore + 'static>(socket: WebSocket, shared: Arc<Shared<S>>) {
@@ -214,7 +219,7 @@ async fn read_loop<S: RoomStore>(mut stream: SplitStream<WebSocket>, id: &str, s
         };
         match shared.signaling.handle_text(id, &text).await {
             Ok(outgoing) => {
-                joined |= welcomed(&outgoing);
+                joined |= admitted(id, &outgoing);
                 shared.deliver(outgoing);
             }
             Err(err) => {

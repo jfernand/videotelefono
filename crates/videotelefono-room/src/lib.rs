@@ -25,10 +25,10 @@ mod signaling;
 mod store;
 
 pub use auth::{AllowAll, Authorizer, JoinRequest, Participant};
-pub use config::{Config, DEFAULT_MAX_PEERS, IceProvider};
+pub use config::{Config, DEFAULT_MAX_PEERS, DEFAULT_MAX_PRESENCE, IceProvider};
 pub use error::StoreError;
 pub use signaling::{Outgoing, Signaling};
-pub use store::{JoinOutcome, Left, RoomStore};
+pub use store::{JoinOutcome, Left, Member, Ring, RingStart, RoomStore};
 
 #[cfg(feature = "memory")]
 mod memory;

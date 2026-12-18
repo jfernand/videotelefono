@@ -14,6 +14,20 @@
 //! `https://abc123.execute-api.eu-west-1.amazonaws.com/prod`), plus the
 //! variables of `videotelefono_room::env` (tickets, STUN/TURN, capacity).
 //!
+//! To embed it in your own binary, for instance to read the ticket secret
+//! from a secret store instead of the environment, call [`run_with`] with a
+//! lookup that supplies those variables:
+//!
+//! ```no_run
+//! # async fn f(secret: String) -> Result<(), lambda_runtime::Error> {
+//! videotelefono_lambda::run_with(move |name| match name {
+//!     "VT_TICKET_SECRET" => Some(secret.clone()),
+//!     _ => std::env::var(name).ok(),
+//! })
+//! .await
+//! # }
+//! ```
+//!
 //! [`DynamoStore`]: videotelefono_room::DynamoStore
 
 #![forbid(unsafe_code)]
@@ -28,6 +42,36 @@ pub use aws_lambda_events;
 
 mod gateway;
 pub use gateway::{Connections, Gateway, Posted};
+
+/// Runs the Lambda function until the runtime stops it, reading every
+/// `VT_*` setting through `lookup` (the bundled binary passes
+/// `std::env::var`). Fails at startup on a missing or invalid setting.
+pub async fn run_with(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(), lambda_runtime::Error> {
+    use std::sync::Arc;
+
+    use lambda_runtime::{Error, LambdaEvent, service_fn};
+    use videotelefono_room::{DynamoStore, aws_sdk_dynamodb, env};
+
+    let config = env::config_from(&lookup)?.config;
+    let table = lookup("VT_DYNAMODB_TABLE").ok_or("VT_DYNAMODB_TABLE must name the rooms table")?;
+    let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let store = DynamoStore::new(aws_sdk_dynamodb::Client::new(&sdk), table);
+    let gateway = Gateway::new(sdk).with_callback_url(lookup("VT_CALLBACK_URL"));
+    let handler = Arc::new(WebSocketHandler::new(
+        Signaling::new(store, config),
+        gateway,
+    ));
+
+    lambda_runtime::run(service_fn(
+        move |event: LambdaEvent<ApiGatewayWebsocketProxyRequest>| {
+            let handler = handler.clone();
+            async move { handler.handle(event.payload).await.map_err(Error::from) }
+        },
+    ))
+    .await
+}
 
 /// Handles API Gateway WebSocket events.
 pub struct WebSocketHandler<S, C = Gateway> {
@@ -134,6 +178,12 @@ mod tests {
                 ServerMsg::Signal { from, .. } => format!("signal({from})"),
                 ServerMsg::Full { .. } => "full".to_owned(),
                 ServerMsg::Denied { .. } => "denied".to_owned(),
+                ServerMsg::Presence { members } => {
+                    let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
+                    format!("presence({})", names.join(","))
+                }
+                ServerMsg::Ring { from, .. } => format!("ring({from})"),
+                ServerMsg::RingUpdate { status, .. } => format!("ring-update({status:?})"),
             };
             self.log
                 .lock()
@@ -238,6 +288,40 @@ mod tests {
         send(&h, "$default", "a", JOIN).await;
         send(&h, "$default", "b", JOIN).await;
         assert_eq!(log(&h), ["a<-welcome(0)", "a<-joined(b)", "a<-left(b)"]);
+    }
+
+    #[tokio::test]
+    async fn presence_updates_reach_everyone_and_vanished_connections_leave() {
+        let h = handler(vec!["gone"]);
+        let present = |name: &str| {
+            format!(r#"{{"type":"present","space":"s","name":"{name}","where":"/p"}}"#)
+        };
+        send(&h, "$default", "a", &present("ana")).await;
+        send(&h, "$default", "b", &present("bea")).await;
+        let mut got = log(&h);
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "a<-presence(ana)",
+                "a<-presence(ana,bea)",
+                "b<-presence(ana,bea)"
+            ]
+        );
+
+        // "gone" cannot be reached: it is removed, and the others are sent
+        // the corrected list after the one that included it.
+        send(&h, "$default", "gone", &present("cy")).await;
+        let got = log(&h);
+        assert_eq!(
+            &got[got.len() - 2..],
+            ["a<-presence(ana,bea)", "b<-presence(ana,bea)"]
+        );
+        assert_eq!(got.len(), 4);
+        assert_eq!(h.signaling().store().room_of("gone").await.unwrap(), None);
+
+        send(&h, "$disconnect", "a", "").await;
+        assert_eq!(log(&h), ["b<-presence(bea)"]);
     }
 
     #[tokio::test]

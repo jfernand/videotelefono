@@ -74,11 +74,39 @@ Anything else can be restyled through `::part()`, e.g.
 in the header of
 [`video-call.js`](crates/videotelefono-web/assets/video-call.js).
 
+## Presence
+
+The same signalling also tells a site who is online, without a call.
+[`presence.js`](crates/videotelefono-web/assets/presence.js) (served as
+`videotelefono_web::PRESENCE_JS`) is a UI-less module:
+
+```js
+import { Presence } from '/presence.js';
+const presence = new Presence({
+  signaling: 'wss://signal.example.org/', space: 'operar', where: location.pathname,
+  ticketProvider: async () => (await fetch('/presence/ticket')).text(),
+});
+presence.addEventListener('change', (e) => render(e.detail.members));
+// members: [{name, connections, where: ["/plan/T-12", …]}]
+```
+
+Tickets for presence are minted for room `presence:<space>`; call joins to
+`presence:` rooms are refused, so the two kinds of ticket can't be swapped.
+A person stays listed while any of their connections is open, plus a short
+grace period (`graceMs`, default 5 s) so page loads don't flicker.
+
+People in a space can ring each other: `presence.ring('bea', {room: 'sala'})`
+pops up in all of Bea's tabs (event `ring`); `presence.answer(id, true)` or
+`presence.cancel(id)` end it, and every tab of both people gets the outcome
+(`ring-update`). A ring rings for 40 s; one per caller at a time, at most one
+every 5 s. The caller's name always comes from their presence ticket.
+
 ## Configuration (server and Lambda binaries)
 
 | Variable | Meaning |
 |---|---|
 | `VT_MAX_PEERS` | Room capacity (default 8) |
+| `VT_PRESENCE_MAX` | Connections per presence space (default 256) |
 | `VT_TICKET_SECRET` | Require join tickets signed with this secret (at least 16 bytes). Unset: anyone may join |
 | `VT_STUN_URLS` | Comma-separated `stun:` URLs |
 | `VT_TURN_URLS`, `VT_TURN_SECRET`, `VT_TURN_TTL_SECS` | TURN relay with coturn-style shared-secret credentials; requires `VT_TICKET_SECRET` |

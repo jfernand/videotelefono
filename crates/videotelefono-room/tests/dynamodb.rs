@@ -34,7 +34,7 @@ use aws_sdk_dynamodb::{
         ScalarAttributeType,
     },
 };
-use videotelefono_room::{DynamoStore, JoinOutcome, RoomStore};
+use videotelefono_room::{DynamoStore, JoinOutcome, Member, Ring, RingStart, RoomStore};
 
 type Meanwhile = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -204,6 +204,112 @@ async fn join_leave_and_capacity() {
 
     // The freed seat can be taken.
     assert_eq!(others(store.join("r", "c", "Cy", 2).await.unwrap()), ["b"]);
+}
+
+#[tokio::test]
+#[ignore = "needs VT_TEST_DYNAMODB_ENDPOINT"]
+async fn places_are_kept_per_member_until_they_leave() {
+    let store = store().await;
+    store.join("presence:s", "a", "Ana", 9).await.unwrap();
+    store.join("presence:s", "b", "Bea", 9).await.unwrap();
+    assert_eq!(
+        store.set_place("a", "/plan/T-12").await.unwrap().as_deref(),
+        Some("presence:s")
+    );
+    assert_eq!(store.set_place("nobody", "/x").await.unwrap(), None);
+    // A ping keeps the place.
+    store.touch("a").await.unwrap();
+    let member = |id: &str, name: &str, place: &str| Member {
+        id: id.into(),
+        name: name.into(),
+        place: place.into(),
+    };
+    assert_eq!(
+        store.members("presence:s").await.unwrap(),
+        vec![member("a", "Ana", "/plan/T-12"), member("b", "Bea", "")]
+    );
+    store.leave("a").await.unwrap();
+    assert_eq!(store.set_place("a", "/y").await.unwrap(), None);
+    assert_eq!(
+        store.members("presence:s").await.unwrap(),
+        vec![member("b", "Bea", "")]
+    );
+    assert!(store.members("empty").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs VT_TEST_DYNAMODB_ENDPOINT"]
+async fn rings_are_one_at_a_time_spaced_out_and_answered_once() {
+    let store = store().await;
+    let ring = Ring {
+        id: "1".into(),
+        room: "presence:s".into(),
+        from: "ana".into(),
+        to: "bea".into(),
+        call_room: Some("operar".into()),
+        deadline: 145,
+    };
+    let room = "presence:s";
+    assert_eq!(
+        store.start_ring(&ring, 100, 5).await.unwrap(),
+        RingStart::Started
+    );
+    assert_eq!(
+        store.start_ring(&ring, 144, 5).await.unwrap(),
+        RingStart::Busy
+    );
+    assert_eq!(
+        store
+            .end_ring(room, "ana", "1", Some("bea"), 145)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let next = Ring {
+        id: "2".into(),
+        deadline: 190,
+        call_room: None,
+        ..ring.clone()
+    };
+    assert_eq!(
+        store.start_ring(&next, 145, 5).await.unwrap(),
+        RingStart::Started
+    );
+    assert_eq!(
+        store.end_ring(room, "ana", "1", None, 150).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .end_ring(room, "ana", "2", Some("cy"), 150)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .end_ring(room, "ana", "2", Some("bea"), 150)
+            .await
+            .unwrap(),
+        Some(next.clone())
+    );
+    assert_eq!(
+        store.end_ring(room, "ana", "2", None, 150).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.start_ring(&ring, 149, 5).await.unwrap(),
+        RingStart::TooSoon
+    );
+    assert_eq!(
+        store.start_ring(&ring, 150, 5).await.unwrap(),
+        RingStart::Started
+    );
+    assert_eq!(
+        store.end_ring(room, "ana", "1", None, 150).await.unwrap(),
+        Some(ring)
+    );
 }
 
 #[tokio::test]

@@ -22,6 +22,12 @@ pub type RoomId = String;
 
 pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_ROOM_CHARS: usize = 64;
+pub const MAX_WHERE_CHARS: usize = 128;
+
+/// Presence spaces live in the room namespace under this prefix: a ticket
+/// for room `presence:<space>` admits to that space, and call joins to
+/// rooms with this prefix are refused.
+pub const PRESENCE_PREFIX: &str = "presence:";
 
 /// Messages sent by a browser.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +54,46 @@ pub enum ClientMsg {
     /// gateways (API Gateway: 10 minutes) close idle WebSockets, and
     /// signaling is silent during an established call.
     Ping,
+    /// Must be the first message on a presence connection, instead of
+    /// `join`. The ticket (if the backend requires tickets) is for room
+    /// `presence:<space>`.
+    Present {
+        space: String,
+        /// Display name; replaced by the ticket's name when tickets are
+        /// required.
+        #[serde(default)]
+        name: String,
+        /// Where this connection is, e.g. the page path; up to
+        /// [`MAX_WHERE_CHARS`].
+        #[serde(default, rename = "where")]
+        place: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
+    },
+    /// Moves a presence connection.
+    Where {
+        #[serde(rename = "where")]
+        place: String,
+    },
+    /// From a presence connection: ring person `to` in the same space,
+    /// optionally inviting them to call room `room`.
+    Ring {
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<RoomId>,
+    },
+    /// Accept or decline ring `id` from `from`.
+    Answer {
+        id: String,
+        from: String,
+        accept: bool,
+    },
+    /// The caller withdraws ring `id`; `timeout` when it went unanswered.
+    Cancel {
+        id: String,
+        #[serde(default)]
+        timeout: bool,
+    },
 }
 
 /// Messages sent by the signaling backend.
@@ -86,6 +132,67 @@ pub enum ServerMsg {
     Denied {
         reason: String,
     },
+    /// Everyone in a presence space, sent to every connection in it on each
+    /// arrival, departure or move.
+    Presence {
+        members: Vec<PresenceMember>,
+    },
+    /// Someone is ringing you; sent to each of your presence connections.
+    /// Stop showing it after `ttl_ms` even if no update arrives.
+    Ring {
+        id: String,
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<RoomId>,
+        ttl_ms: u64,
+    },
+    /// What happened to a ring. `id` is empty when the ring was refused
+    /// before it started.
+    RingUpdate {
+        id: String,
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<RoomId>,
+        status: RingStatus,
+    },
+}
+
+/// The state of a ring, as told to caller and callee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RingStatus {
+    /// Started; to the caller's connections. The callee's get `ring`.
+    Ringing,
+    /// The remaining statuses end the ring and go to both people's
+    /// connections, except where noted.
+    Accepted,
+    Declined,
+    Cancelled,
+    Timeout,
+    /// Refusals, to the requesting connection only: the callee is not in
+    /// the space,
+    Unavailable,
+    /// the caller already has a ring outstanding,
+    Busy,
+    /// the caller rang too recently,
+    TooSoon,
+    /// or the request was malformed (yourself, a bad room, not present).
+    Invalid,
+    /// An answer or cancel for a ring that is no longer ringing; to the
+    /// requesting connection only.
+    Ended,
+}
+
+/// One person in a presence space, over all of their connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceMember {
+    pub name: String,
+    /// Open connections (tabs, devices).
+    pub connections: usize,
+    /// The distinct non-empty `where` values of those connections.
+    #[serde(rename = "where")]
+    pub places: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +242,29 @@ pub fn valid_room(room: &str) -> bool {
         && room
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+}
+
+/// The room that holds presence space `space`, if `space` is a valid room
+/// name and the result fits [`MAX_ROOM_CHARS`].
+pub fn presence_room(space: &str) -> Option<RoomId> {
+    let room = format!("{PRESENCE_PREFIX}{space}");
+    (valid_room(space) && valid_room(&room)).then_some(room)
+}
+
+/// Whether `room` holds a presence space rather than a call.
+pub fn is_presence_room(room: &str) -> bool {
+    room.starts_with(PRESENCE_PREFIX)
+}
+
+/// Strips deceptive characters, trims, and truncates to
+/// [`MAX_WHERE_CHARS`]. May be empty.
+pub fn clean_place(raw: &str) -> String {
+    let place: String = raw
+        .chars()
+        .filter(|c| !is_deceptive(*c))
+        .take(MAX_WHERE_CHARS)
+        .collect();
+    place.trim().to_owned()
 }
 
 /// Characters that are invisible or reorder the text around them, which
@@ -215,6 +345,90 @@ mod tests {
     }
 
     #[test]
+    fn presence_wire_format() {
+        let present: ClientMsg = serde_json::from_value(
+            json!({"type": "present", "space": "operar", "where": "/plan/T-12", "ticket": "t"}),
+        )
+        .unwrap();
+        assert_eq!(
+            present,
+            ClientMsg::Present {
+                space: "operar".into(),
+                name: String::new(),
+                place: "/plan/T-12".into(),
+                ticket: Some("t".into())
+            }
+        );
+        assert_eq!(
+            ClientMsg::from_json(r#"{"type":"where","where":"/panel"}"#).unwrap(),
+            ClientMsg::Where {
+                place: "/panel".into()
+            }
+        );
+        let presence = ServerMsg::Presence {
+            members: vec![PresenceMember {
+                name: "ana".into(),
+                connections: 2,
+                places: vec!["/panel".into()],
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&presence).unwrap(),
+            json!({"type": "presence",
+                   "members": [{"name": "ana", "connections": 2, "where": ["/panel"]}]})
+        );
+        assert!(!presence.is_terminal());
+    }
+
+    #[test]
+    fn ring_wire_format() {
+        assert_eq!(
+            ClientMsg::from_json(r#"{"type":"cancel","id":"x"}"#).unwrap(),
+            ClientMsg::Cancel {
+                id: "x".into(),
+                timeout: false
+            }
+        );
+        let ring = ServerMsg::Ring {
+            id: "x".into(),
+            from: "ana".into(),
+            room: Some("operar".into()),
+            ttl_ms: 40_000,
+        };
+        assert_eq!(
+            serde_json::to_value(&ring).unwrap(),
+            json!({"type": "ring", "id": "x", "from": "ana", "room": "operar", "ttlMs": 40000})
+        );
+        let update = ServerMsg::RingUpdate {
+            id: "x".into(),
+            from: "ana".into(),
+            to: "bea".into(),
+            room: None,
+            status: RingStatus::TooSoon,
+        };
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            json!({"type": "ring-update", "id": "x", "from": "ana", "to": "bea", "status": "too-soon"})
+        );
+    }
+
+    #[test]
+    fn presence_rooms_and_places() {
+        assert_eq!(presence_room("operar").as_deref(), Some("presence:operar"));
+        assert_eq!(presence_room(""), None);
+        assert_eq!(presence_room("a b"), None);
+        assert_eq!(
+            presence_room(&"x".repeat(55)),
+            Some(format!("presence:{}", "x".repeat(55)))
+        );
+        assert_eq!(presence_room(&"x".repeat(56)), None);
+        assert!(is_presence_room("presence:operar"));
+        assert!(!is_presence_room("operar"));
+        assert_eq!(clean_place("  /plan/T-12\u{202E} "), "/plan/T-12");
+        assert_eq!(clean_place(&"p".repeat(200)).len(), MAX_WHERE_CHARS);
+    }
+
+    #[test]
     fn names() {
         assert_eq!(clean_name("  "), "Guest");
         assert_eq!(clean_name("a\u{7}b"), "ab");
@@ -237,6 +451,26 @@ mod tests {
                 data: json!({"candidate": null}),
             },
             ClientMsg::Ping,
+            ClientMsg::Present {
+                space: "s".into(),
+                name: String::new(),
+                place: "/p".into(),
+                ticket: None,
+            },
+            ClientMsg::Where { place: "/q".into() },
+            ClientMsg::Ring {
+                to: "bea".into(),
+                room: Some("operar".into()),
+            },
+            ClientMsg::Answer {
+                id: "i".into(),
+                from: "ana".into(),
+                accept: true,
+            },
+            ClientMsg::Cancel {
+                id: "i".into(),
+                timeout: false,
+            },
         ];
         for msg in client {
             assert_eq!(ClientMsg::from_json(&msg.to_json()).unwrap(), msg);
@@ -250,6 +484,20 @@ mod tests {
             ServerMsg::Full { max: 5 },
             ServerMsg::Denied {
                 reason: "no".into(),
+            },
+            ServerMsg::Presence { members: vec![] },
+            ServerMsg::Ring {
+                id: "i".into(),
+                from: "ana".into(),
+                room: None,
+                ttl_ms: 40_000,
+            },
+            ServerMsg::RingUpdate {
+                id: String::new(),
+                from: "ana".into(),
+                to: "bea".into(),
+                room: None,
+                status: RingStatus::TooSoon,
             },
         ];
         for msg in server {

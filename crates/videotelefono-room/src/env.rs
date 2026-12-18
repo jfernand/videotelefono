@@ -4,6 +4,7 @@
 //! | Variable | Meaning |
 //! |---|---|
 //! | `VT_MAX_PEERS` | Room capacity (default 8) |
+//! | `VT_PRESENCE_MAX` | Connections per presence space (default 256) |
 //! | `VT_TICKET_SECRET` | Joins need a ticket signed with this secret ([`TicketAuthorizer`]), at least 16 bytes. Unset: anyone may join |
 //! | `VT_STUN_URLS` | Comma-separated `stun:` URLs |
 //! | `VT_TURN_URLS` | Comma-separated `turn:`/`turns:` URLs; requires `VT_TURN_SECRET` and `VT_TICKET_SECRET` |
@@ -18,8 +19,8 @@ use std::{sync::Arc, time::Duration};
 use videotelefono_protocol::IceServer;
 
 use crate::{
-    AllowAll, Authorizer, Config, DEFAULT_MAX_PEERS, IceProvider, ticket::TicketAuthorizer,
-    turn::TurnRest,
+    AllowAll, Authorizer, Config, DEFAULT_MAX_PEERS, DEFAULT_MAX_PRESENCE, IceProvider,
+    ticket::TicketAuthorizer, turn::TurnRest,
 };
 
 pub const MIN_SECRET_BYTES: usize = 16;
@@ -48,7 +49,8 @@ pub fn config_from(lookup: impl Fn(&str) -> Option<String>) -> Result<EnvConfig,
         None => Arc::new(AllowAll),
     };
     let config = Config {
-        max_peers: env.max_peers()?,
+        max_peers: env.count("VT_MAX_PEERS", DEFAULT_MAX_PEERS)?,
+        max_presence: env.count("VT_PRESENCE_MAX", DEFAULT_MAX_PRESENCE)?,
         authorizer,
         ice,
     };
@@ -94,10 +96,11 @@ impl Env<'_> {
         }
     }
 
-    fn max_peers(&self) -> Result<usize, String> {
-        match self.number("VT_MAX_PEERS", DEFAULT_MAX_PEERS as u64)? {
-            0 => Err("VT_MAX_PEERS must be at least 1".to_owned()),
-            max => usize::try_from(max).map_err(|_| "VT_MAX_PEERS is too large".to_owned()),
+    /// A capacity: a whole number of at least 1.
+    fn count(&self, name: &str, default: usize) -> Result<usize, String> {
+        match self.number(name, default as u64)? {
+            0 => Err(format!("{name} must be at least 1")),
+            max => usize::try_from(max).map_err(|_| format!("{name} is too large")),
         }
     }
 
@@ -209,6 +212,13 @@ mod tests {
         assert_eq!(build(&[("VT_MAX_PEERS", "1")]).unwrap().config.max_peers, 1);
         assert!(build(&[("VT_MAX_PEERS", "0")]).is_err());
         assert!(build(&[("VT_MAX_PEERS", "many")]).is_err());
+        let presence = |v| build(&[("VT_PRESENCE_MAX", v)]).map(|e| e.config.max_presence);
+        assert_eq!(
+            build(&[]).unwrap().config.max_presence,
+            DEFAULT_MAX_PRESENCE
+        );
+        assert_eq!(presence("20"), Ok(20));
+        assert!(presence("0").is_err());
     }
 
     #[test]

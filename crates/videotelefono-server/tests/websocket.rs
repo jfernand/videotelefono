@@ -194,3 +194,39 @@ async fn the_default_router_serves_signaling_at_ws() {
     let (_ana, welcome) = join(&url, "Ana").await;
     assert_eq!(welcome["type"], "welcome");
 }
+
+#[tokio::test]
+async fn presence_connections_stay_past_the_join_deadline() {
+    let limits = Limits {
+        join_deadline: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let url = serve(5, limits).await;
+    let present = |name: &str, place: &str| json!({"type": "present", "space": "operar", "name": name, "where": place});
+
+    let mut ana = connect(&url).await;
+    send(&mut ana, present("Ana", "/plan/T-12")).await;
+    let list = next(&mut ana).await.unwrap();
+    assert_eq!(
+        list,
+        json!({"type": "presence",
+               "members": [{"name": "Ana", "connections": 1, "where": ["/plan/T-12"]}]})
+    );
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut bea = connect(&url).await;
+    send(&mut bea, present("Bea", "")).await;
+    assert_eq!(next(&mut bea).await.unwrap()["members"][1]["name"], "Bea");
+    assert_eq!(next(&mut ana).await.unwrap()["members"][1]["name"], "Bea");
+
+    send(&mut bea, json!({"type": "where", "where": "/panel"})).await;
+    assert_eq!(
+        next(&mut ana).await.unwrap()["members"][1]["where"],
+        json!(["/panel"])
+    );
+    next(&mut bea).await.unwrap();
+
+    drop(bea);
+    let list = next(&mut ana).await.unwrap();
+    assert_eq!(list["members"].as_array().unwrap().len(), 1);
+}

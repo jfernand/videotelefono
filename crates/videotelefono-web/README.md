@@ -14,3 +14,6 @@ defaults), so each site maps its own design tokens onto them, e.g.
 `video-call { --vc-accent: var(--brand); }`, and can restyle further with
 `::part()`. Attributes, events, properties and parts are listed at the top of
 `assets/video-call.js`. Feature `axum` adds ready-made routers.
+
+`PRESENCE_JS` is a second module, with no UI, that reports who is online in a
+presence space; its options and events are at the top of `assets/presence.js`.

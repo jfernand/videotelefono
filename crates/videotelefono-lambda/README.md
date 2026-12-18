@@ -16,3 +16,7 @@ Deployment outline:
   `execute-api:ManageConnections` on the API.
 
 Build with `cargo lambda build --release -p videotelefono-lambda`.
+
+To run it from your own binary, for example with the ticket secret read from
+a secret store, call `videotelefono_lambda::run_with(lookup)`; `lookup` supplies
+the `VT_*` settings by name.

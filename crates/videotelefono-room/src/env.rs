@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `VT_MAX_PEERS` | Room capacity (default 8) |
 //! | `VT_PRESENCE_MAX` | Connections per presence space (default 256) |
+//! | `VT_MUTE_OTHERS` | Who may mute other call members: `everyone` (default) or `nobody` |
 //! | `VT_TICKET_SECRET` | Joins need a ticket signed with this secret ([`TicketAuthorizer`]), at least 16 bytes. Unset: anyone may join |
 //! | `VT_STUN_URLS` | Comma-separated `stun:` URLs |
 //! | `VT_TURN_URLS` | Comma-separated `turn:`/`turns:` URLs; requires `VT_TURN_SECRET` and `VT_TICKET_SECRET` |
@@ -19,7 +20,7 @@ use std::{sync::Arc, time::Duration};
 use videotelefono_protocol::IceServer;
 
 use crate::{
-    AllowAll, Authorizer, Config, DEFAULT_MAX_PEERS, DEFAULT_MAX_PRESENCE, IceProvider,
+    AllowAll, Authorizer, Config, DEFAULT_MAX_PEERS, DEFAULT_MAX_PRESENCE, IceProvider, MuteOthers,
     ticket::TicketAuthorizer, turn::TurnRest,
 };
 
@@ -51,6 +52,7 @@ pub fn config_from(lookup: impl Fn(&str) -> Option<String>) -> Result<EnvConfig,
     let config = Config {
         max_peers: env.count("VT_MAX_PEERS", DEFAULT_MAX_PEERS)?,
         max_presence: env.count("VT_PRESENCE_MAX", DEFAULT_MAX_PRESENCE)?,
+        mute_others: env.mute_others()?,
         authorizer,
         ice,
     };
@@ -93,6 +95,16 @@ impl Env<'_> {
                 Err(format!("{name} must be at least {MIN_SECRET_BYTES} bytes"))
             }
             value => Ok(value.map(String::into_bytes)),
+        }
+    }
+
+    fn mute_others(&self) -> Result<MuteOthers, String> {
+        match self.var("VT_MUTE_OTHERS")?.as_deref().map(str::trim) {
+            None | Some("everyone") => Ok(MuteOthers::Everyone),
+            Some("nobody") => Ok(MuteOthers::Nobody),
+            Some(other) => Err(format!(
+                "VT_MUTE_OTHERS must be everyone or nobody, got {other:?}"
+            )),
         }
     }
 
@@ -219,6 +231,11 @@ mod tests {
         );
         assert_eq!(presence("20"), Ok(20));
         assert!(presence("0").is_err());
+        let mute = |v| build(&[("VT_MUTE_OTHERS", v)]).map(|e| e.config.mute_others);
+        assert_eq!(build(&[]).unwrap().config.mute_others, MuteOthers::Everyone);
+        assert_eq!(mute(" nobody "), Ok(MuteOthers::Nobody));
+        assert_eq!(mute("everyone"), Ok(MuteOthers::Everyone));
+        assert!(mute("admins").is_err());
     }
 
     #[test]

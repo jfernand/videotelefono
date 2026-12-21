@@ -29,6 +29,8 @@ pub struct Member {
     pub name: String,
     /// Set by [`RoomStore::set_place`]; empty until then.
     pub place: String,
+    /// Microphone muted for the room ([`RoomStore::set_muted`]).
+    pub muted: bool,
 }
 
 /// A ring from one person to another in a presence space.
@@ -110,6 +112,14 @@ pub trait RoomStore: Send + Sync {
         callee: Option<&str>,
         now: u64,
     ) -> impl Future<Output = Result<Option<Ring>, StoreError>> + Send;
+
+    /// Records whether `peer`'s microphone is muted. Returns its room, or
+    /// `None` if it is not a member.
+    fn set_muted(
+        &self,
+        peer: &str,
+        muted: bool,
+    ) -> impl Future<Output = Result<Option<RoomId>, StoreError>> + Send;
 
     /// The current members of `room`, with their places.
     fn members(&self, room: &str) -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;

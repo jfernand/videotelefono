@@ -12,7 +12,9 @@ use videotelefono_protocol::{
     clean_place, is_presence_room, presence_room, valid_room,
 };
 
-use crate::{Config, JoinOutcome, JoinRequest, Member, Ring, RingStart, RoomStore, StoreError};
+use crate::{
+    Config, JoinOutcome, JoinRequest, Member, MuteOthers, Ring, RingStart, RoomStore, StoreError,
+};
 
 /// How long a ring rings; the caller's client cancels it with `timeout`
 /// then.
@@ -124,6 +126,7 @@ impl<S: RoomStore> Signaling<S> {
                 self.join(&request).await
             }
             ClientMsg::Signal { to, data } => self.relay(from, to, data).await,
+            ClientMsg::Mute { id, muted } => self.mute(from, id, muted).await,
             ClientMsg::Ping => {
                 self.store.touch(from).await?;
                 Ok(Vec::new())
@@ -229,7 +232,10 @@ impl<S: RoomStore> Signaling<S> {
         let max = self.config.max_peers;
         Ok(
             match self.store.join(request.room, peer, &name, max).await? {
-                JoinOutcome::Joined { others } => self.welcome(peer, name, others),
+                JoinOutcome::Joined { others } => {
+                    let muted = self.muted_among(request.room, &others).await?;
+                    self.welcome(peer, name, others, muted)
+                }
                 JoinOutcome::Full => vec![to_peer(peer, ServerMsg::Full { max })],
                 JoinOutcome::AlreadyJoined => denied(peer, "already joined"),
             },
@@ -400,8 +406,61 @@ impl<S: RoomStore> Signaling<S> {
             .collect())
     }
 
+    /// Which of `others` in `room` are muted (no lookup in an empty room).
+    async fn muted_among(
+        &self,
+        room: &str,
+        others: &[PeerInfo],
+    ) -> Result<Vec<PeerId>, StoreError> {
+        if others.is_empty() {
+            return Ok(Vec::new());
+        }
+        let members = self.store.members(room).await?;
+        Ok(members
+            .into_iter()
+            .filter(|m| m.muted && others.iter().any(|o| o.id == m.id))
+            .map(|m| m.id)
+            .collect())
+    }
+
+    /// `from` mutes or unmutes `target` for the whole room, if allowed:
+    /// always for themselves, for others per [`Config::mute_others`].
+    async fn mute(
+        &self,
+        from: &str,
+        target: PeerId,
+        muted: bool,
+    ) -> Result<Vec<Outgoing>, StoreError> {
+        let allowed = target == from
+            || (self.config.mute_others == MuteOthers::Everyone
+                && self.share_a_room(from, &target).await?);
+        if !allowed {
+            return Ok(Vec::new());
+        }
+        let Some(room) = self.store.room_of(&target).await? else {
+            return Ok(Vec::new());
+        };
+        if is_presence_room(&room) || self.store.set_muted(&target, muted).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        let msg = ServerMsg::Muted { id: target, muted };
+        Ok(self
+            .store
+            .members(&room)
+            .await?
+            .iter()
+            .map(|m| to_peer(&m.id, msg.clone()))
+            .collect())
+    }
+
     /// The newcomer's welcome first, then a notification per existing member.
-    fn welcome(&self, peer: &str, name: String, others: Vec<PeerInfo>) -> Vec<Outgoing> {
+    fn welcome(
+        &self,
+        peer: &str,
+        name: String,
+        others: Vec<PeerInfo>,
+        muted: Vec<PeerId>,
+    ) -> Vec<Outgoing> {
         let joined = ServerMsg::PeerJoined {
             id: peer.to_owned(),
             name: name.clone(),
@@ -415,6 +474,8 @@ impl<S: RoomStore> Signaling<S> {
             name,
             peers: others,
             ice_servers: self.config.ice.ice_servers(peer),
+            mute_others: self.config.mute_others == MuteOthers::Everyone,
+            muted,
         };
         std::iter::once(to_peer(peer, welcome))
             .chain(notices)
@@ -445,7 +506,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{Authorizer, MemoryStore, Participant, Ring, RingStart};
+    use crate::{Authorizer, MemoryStore, MuteOthers, Participant, Ring, RingStart};
     use serde_json::json;
     use videotelefono_protocol::PeerInfo;
 
@@ -998,6 +1059,94 @@ mod tests {
             store.start_ring(&ring, 150, 5).await.unwrap(),
             RingStart::Started
         );
+    }
+
+    fn mute(id: &str, muted: bool) -> ClientMsg {
+        ClientMsg::Mute {
+            id: id.into(),
+            muted,
+        }
+    }
+
+    fn muted_to(out: &[Outgoing], id: &str, muted: bool) -> Vec<String> {
+        let mut to: Vec<String> = out
+            .iter()
+            .map(|o| {
+                assert_eq!(
+                    o.msg,
+                    ServerMsg::Muted {
+                        id: id.into(),
+                        muted
+                    }
+                );
+                o.to.clone()
+            })
+            .collect();
+        to.sort();
+        to
+    }
+
+    #[tokio::test]
+    async fn everyone_mutes_and_unmutes_everyone_for_the_whole_room() {
+        let s = signaling(5);
+        s.handle("a", join("r", "Ana")).await.unwrap();
+        s.handle("b", join("r", "Bea")).await.unwrap();
+        s.handle("x", join("other", "Xia")).await.unwrap();
+
+        let out = s.handle("a", mute("b", true)).await.unwrap();
+        assert_eq!(muted_to(&out, "b", true), ["a", "b"]);
+        let out = s.handle("b", mute("b", false)).await.unwrap();
+        assert_eq!(muted_to(&out, "b", false), ["a", "b"]);
+        let out = s.handle("b", mute("a", true)).await.unwrap();
+        assert_eq!(muted_to(&out, "a", true), ["a", "b"]);
+
+        // A newcomer learns who is muted, and that it may mute others.
+        let out = s.handle("c", join("r", "Cy")).await.unwrap();
+        assert!(
+            matches!(&out[0].msg, ServerMsg::Welcome { muted, mute_others: true, .. }
+            if muted == &vec!["a".to_owned()])
+        );
+
+        // Not across rooms, not from strangers, not presence members.
+        assert!(s.handle("x", mute("a", false)).await.unwrap().is_empty());
+        assert!(
+            s.handle("nobody", mute("a", false))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(s.handle("a", mute("ghost", true)).await.unwrap().is_empty());
+        s.handle("p", present("s", "Pat", "")).await.unwrap();
+        assert!(s.handle("p", mute("p", true)).await.unwrap().is_empty());
+
+        // Leaving clears the state.
+        s.disconnect("a").await.unwrap();
+        s.handle("a", join("r", "Ana")).await.unwrap();
+        let out = s.handle("d", join("r", "Dee")).await.unwrap();
+        assert!(matches!(&out[0].msg, ServerMsg::Welcome { muted, .. } if muted.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn with_mute_others_off_people_mute_only_themselves() {
+        let s = Signaling::new(
+            MemoryStore::default(),
+            Config {
+                mute_others: MuteOthers::Nobody,
+                ..Config::default()
+            },
+        );
+        let out = s.handle("a", join("r", "Ana")).await.unwrap();
+        assert!(matches!(
+            &out[0].msg,
+            ServerMsg::Welcome {
+                mute_others: false,
+                ..
+            }
+        ));
+        s.handle("b", join("r", "Bea")).await.unwrap();
+        assert!(s.handle("a", mute("b", true)).await.unwrap().is_empty());
+        let out = s.handle("a", mute("a", true)).await.unwrap();
+        assert_eq!(muted_to(&out, "a", true), ["a", "b"]);
     }
 
     #[test]

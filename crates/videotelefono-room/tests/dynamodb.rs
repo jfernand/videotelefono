@@ -223,6 +223,7 @@ async fn places_are_kept_per_member_until_they_leave() {
         id: id.into(),
         name: name.into(),
         place: place.into(),
+        muted: false,
     };
     assert_eq!(
         store.members("presence:s").await.unwrap(),

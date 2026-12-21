@@ -107,6 +107,7 @@ every 5 s. The caller's name always comes from their presence ticket.
 |---|---|
 | `VT_MAX_PEERS` | Room capacity (default 8) |
 | `VT_PRESENCE_MAX` | Connections per presence space (default 256) |
+| `VT_MUTE_OTHERS` | Who may mute and unmute other people in a call: `everyone` (default) or `nobody` |
 | `VT_TICKET_SECRET` | Require join tickets signed with this secret (at least 16 bytes). Unset: anyone may join |
 | `VT_STUN_URLS` | Comma-separated `stun:` URLs |
 | `VT_TURN_URLS`, `VT_TURN_SECRET`, `VT_TURN_TTL_SECS` | TURN relay with coturn-style shared-secret credentials; requires `VT_TICKET_SECRET` |

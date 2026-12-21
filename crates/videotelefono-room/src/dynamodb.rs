@@ -33,7 +33,7 @@ type TransactError = Box<SdkError<TransactWriteItemsError>>;
 /// | pk | sk | attributes |
 /// |---|---|---|
 /// | `room#<room>` | `#meta` | `v`: version, `expires` |
-/// | `room#<room>` | `peer#<peer>` | `name`, `expires`, `where` (presence) |
+/// | `room#<room>` | `peer#<peer>` | `name`, `expires`, `where` (presence), `muted` |
 /// | `peer#<peer>` | `#peer` | `room`, `expires` |
 /// | `ring#<room>` | `from#<caller>` | `id`, `to`, `callRoom`, `deadline`, `started`, `open`, `expires` |
 ///
@@ -175,6 +175,7 @@ fn member(item: &Item, sk: &str, now: u64) -> Option<Member> {
         id: id.to_owned(),
         name: text(item, "name").unwrap_or_default().to_owned(),
         place: text(item, "where").unwrap_or_default().to_owned(),
+        muted: matches!(item.get("muted"), Some(AttributeValue::Bool(true))),
     })
 }
 
@@ -371,6 +372,43 @@ impl DynamoStore {
         }
     }
 
+    /// Sets one attribute of `peer`'s member item. Returns its room, or
+    /// `None` if it is not (or no longer) a member.
+    async fn set_member_attribute(
+        &self,
+        peer: &str,
+        attribute: &str,
+        value: AttributeValue,
+    ) -> Result<Option<RoomId>, StoreError> {
+        let Some(room) = self.room_of(peer).await? else {
+            return Ok(None);
+        };
+        let sent = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", s(room_pk(&room)))
+            .key("sk", s(member_sk(peer)))
+            .update_expression("SET #a = :v")
+            .condition_expression("attribute_exists(pk)")
+            .expression_attribute_names("#a", attribute)
+            .expression_attribute_values(":v", value)
+            .send()
+            .await;
+        match sent {
+            Ok(_) => Ok(Some(room)),
+            // Left in the meantime.
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_conditional_check_failed_exception()) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(StoreError::new(err)),
+        }
+    }
+
     async fn remaining(&self, room: &str) -> Result<Vec<String>, StoreError> {
         let members = self.snapshot(room).await?.members;
         Ok(members.into_iter().map(|m| m.id).collect())
@@ -449,33 +487,12 @@ impl RoomStore for DynamoStore {
     }
 
     async fn set_place(&self, peer: &str, place: &str) -> Result<Option<RoomId>, StoreError> {
-        let Some(room) = self.room_of(peer).await? else {
-            return Ok(None);
-        };
-        let sent = self
-            .client
-            .update_item()
-            .table_name(&self.table)
-            .key("pk", s(room_pk(&room)))
-            .key("sk", s(member_sk(peer)))
-            .update_expression("SET #w = :w")
-            .condition_expression("attribute_exists(pk)")
-            .expression_attribute_names("#w", "where")
-            .expression_attribute_values(":w", s(place))
-            .send()
-            .await;
-        match sent {
-            Ok(_) => Ok(Some(room)),
-            // Left in the meantime.
-            Err(err)
-                if err
-                    .as_service_error()
-                    .is_some_and(|e| e.is_conditional_check_failed_exception()) =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(StoreError::new(err)),
-        }
+        self.set_member_attribute(peer, "where", s(place)).await
+    }
+
+    async fn set_muted(&self, peer: &str, muted: bool) -> Result<Option<RoomId>, StoreError> {
+        self.set_member_attribute(peer, "muted", AttributeValue::Bool(muted))
+            .await
     }
 
     async fn members(&self, room: &str) -> Result<Vec<Member>, StoreError> {
@@ -600,6 +617,7 @@ mod tests {
                 ("sk", s("peer#live")),
                 ("name", s("Ana")),
                 ("where", s("/plan")),
+                ("muted", AttributeValue::Bool(true)),
                 ("expires", n(101)),
             ]),
             item(&[
@@ -617,11 +635,13 @@ mod tests {
             id: "live".into(),
             name: "Ana".into(),
             place: "/plan".into(),
+            muted: true,
         };
         let eternal = Member {
             id: "eternal".into(),
             name: String::new(),
             place: String::new(),
+            muted: false,
         };
         assert_eq!(snapshot.members, vec![ana, eternal]);
         assert_eq!(RoomSnapshot::read(Vec::new(), 100).version, None);

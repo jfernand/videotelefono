@@ -17,6 +17,7 @@ struct Inner {
     rooms: HashMap<RoomId, Vec<PeerInfo>>,
     peer_rooms: HashMap<String, RoomId>,
     places: HashMap<String, String>,
+    muted: std::collections::HashSet<String>,
     /// Each caller's latest ring, by (room, caller): the ring, when it
     /// started, and whether it is still open.
     rings: HashMap<(RoomId, String), (Ring, u64, bool)>,
@@ -53,6 +54,7 @@ impl RoomStore for MemoryStore {
             return Ok(None);
         };
         inner.places.remove(peer);
+        inner.muted.remove(peer);
         let members = inner.rooms.entry(room.clone()).or_default();
         members.retain(|m| m.id != peer);
         let remaining = members.iter().map(|m| m.id.clone()).collect();
@@ -76,6 +78,19 @@ impl RoomStore for MemoryStore {
         Ok(Some(room))
     }
 
+    async fn set_muted(&self, peer: &str, muted: bool) -> Result<Option<RoomId>, StoreError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(room) = inner.peer_rooms.get(peer).cloned() else {
+            return Ok(None);
+        };
+        if muted {
+            inner.muted.insert(peer.to_owned());
+        } else {
+            inner.muted.remove(peer);
+        }
+        Ok(Some(room))
+    }
+
     async fn members(&self, room: &str) -> Result<Vec<Member>, StoreError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let members = inner.rooms.get(room).map(Vec::as_slice).unwrap_or_default();
@@ -85,6 +100,7 @@ impl RoomStore for MemoryStore {
                 id: m.id.clone(),
                 name: m.name.clone(),
                 place: inner.places.get(&m.id).cloned().unwrap_or_default(),
+                muted: inner.muted.contains(&m.id),
             })
             .collect())
     }

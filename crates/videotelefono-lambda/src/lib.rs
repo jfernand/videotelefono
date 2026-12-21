@@ -182,6 +182,7 @@ mod tests {
                     let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
                     format!("presence({})", names.join(","))
                 }
+                ServerMsg::Muted { id, muted } => format!("muted({id},{muted})"),
                 ServerMsg::Ring { from, .. } => format!("ring({from})"),
                 ServerMsg::RingUpdate { status, .. } => format!("ring-update({status:?})"),
             };

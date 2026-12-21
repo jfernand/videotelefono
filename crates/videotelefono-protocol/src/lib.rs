@@ -50,6 +50,9 @@ pub enum ClientMsg {
     },
     /// A WebRTC description or candidate for another member of the room.
     Signal { to: PeerId, data: Value },
+    /// Mutes or unmutes member `id`'s microphone for the whole room: your
+    /// own id always, another member's if the backend allows it.
+    Mute { id: PeerId, muted: bool },
     /// Keepalive with no reply. Clients send one periodically because some
     /// gateways (API Gateway: 10 minutes) close idle WebSockets, and
     /// signaling is silent during an established call.
@@ -111,6 +114,13 @@ pub enum ServerMsg {
         name: String,
         peers: Vec<PeerInfo>,
         ice_servers: Vec<IceServer>,
+        /// Whether this member may mute and unmute others (`mute` with
+        /// another member's id).
+        #[serde(default, skip_serializing_if = "is_false")]
+        mute_others: bool,
+        /// Members whose microphone is muted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        muted: Vec<PeerId>,
     },
     PeerJoined {
         id: PeerId,
@@ -118,6 +128,12 @@ pub enum ServerMsg {
     },
     PeerLeft {
         id: PeerId,
+    },
+    /// Member `id`'s microphone was muted or unmuted; sent to the whole
+    /// room. When `id` is yours, switch your microphone accordingly.
+    Muted {
+        id: PeerId,
+        muted: bool,
     },
     Signal {
         from: PeerId,
@@ -236,6 +252,10 @@ impl ServerMsg {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 /// Room names are 1–64 characters of ASCII letters, digits and `-_.:/`.
 pub fn valid_room(room: &str) -> bool {
     (1..=MAX_ROOM_CHARS).contains(&room.len())
@@ -317,6 +337,8 @@ mod tests {
                 username: None,
                 credential: None,
             }],
+            mute_others: false,
+            muted: vec![],
         };
         assert_eq!(
             serde_json::to_value(&welcome).unwrap(),
@@ -451,6 +473,10 @@ mod tests {
                 data: json!({"candidate": null}),
             },
             ClientMsg::Ping,
+            ClientMsg::Mute {
+                id: "p".into(),
+                muted: true,
+            },
             ClientMsg::Present {
                 space: "s".into(),
                 name: String::new(),
@@ -486,6 +512,18 @@ mod tests {
                 reason: "no".into(),
             },
             ServerMsg::Presence { members: vec![] },
+            ServerMsg::Muted {
+                id: "p".into(),
+                muted: false,
+            },
+            ServerMsg::Welcome {
+                id: "a".into(),
+                name: "ana".into(),
+                peers: vec![],
+                ice_servers: vec![],
+                mute_others: true,
+                muted: vec!["b".into()],
+            },
             ServerMsg::Ring {
                 id: "i".into(),
                 from: "ana".into(),

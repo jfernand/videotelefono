@@ -25,7 +25,14 @@
 //
 // Events (bubble, composed; details in `event.detail`):
 //   vc-joined {id, name}, vc-peer-joined {id, name}, vc-peer-left {id},
-//   vc-left, vc-full {max}, vc-denied {reason}, vc-error {message}
+//   vc-muted {id, muted}, vc-left, vc-full {max}, vc-denied {reason},
+//   vc-error {message}
+//
+// Muting others: when the backend allows it (VT_MUTE_OTHERS, default
+// everyone), each remote camera tile has a button that mutes or unmutes
+// that person's microphone for the whole call. Their own mic switches off
+// or on, and every page also silences them, so a modified page can't talk
+// over a mute. Anyone can unmute themselves with their mic button.
 //
 // Styling: the component reads only its own CSS custom properties, which
 // inherit through the shadow root, so set them on `video-call` (or any
@@ -52,7 +59,8 @@
 // Unset properties fall back to neutral colours that follow the page's
 // light/dark `color-scheme`. For anything else, style the parts:
 //   grid, tile, local, remote, camera, screen, video, label, status,
-//   controls, button, mic, cam, screen-share, leave, off, on
+//   controls, button, mic, cam, screen-share, leave, off, on, mute-other,
+//   muted (on tiles of muted people)
 // e.g. `video-call::part(leave) { background: crimson; color: white; }`.
 
 const DEFAULT_LABELS = {
@@ -63,6 +71,9 @@ const DEFAULT_LABELS = {
   shareScreen: 'Share screen',
   stopSharing: 'Stop sharing',
   leave: 'Leave',
+  muteOther: 'Mute {name}',
+  unmuteOther: 'Unmute {name}',
+  peerMuted: '{name} (muted)',
   you: '{name} (you)',
   yourScreen: 'Your screen',
   peerScreen: '{name} (screen)',
@@ -78,6 +89,7 @@ const DEFAULT_LABELS = {
 const EVENTS = {
   'peer-joined': 'vc-peer-joined',
   'peer-left': 'vc-peer-left',
+  muted: 'vc-muted',
   full: 'vc-full',
   denied: 'vc-denied',
 };
@@ -162,6 +174,13 @@ video { width: 100%; height: 100%; object-fit: contain; display: block; }
   border-radius: var(--_radius);
   background: var(--_surface);
   color: var(--_text);
+  font-size: 0.85em;
+}
+.mute-other {
+  position: absolute;
+  top: var(--_gap);
+  right: var(--_gap);
+  padding: 2px 8px;
   font-size: 0.85em;
 }
 .status {
@@ -309,6 +328,8 @@ class Session {
     this.cameraStream = null;
     this.screenStream = null;
     this.peers = new Map();
+    this.canMuteOthers = false; // the backend lets us mute other people
+    this.mutedPeers = new Set(); // other people whose mic is muted
     this.status = null; // {key, values} so it can be re-rendered on label change
   }
 
@@ -444,6 +465,7 @@ class Session {
       welcome: () => this.onWelcome(msg),
       'peer-joined': () => this.expectPeer(msg.id, msg.name),
       'peer-left': () => this.removePeer(msg.id),
+      muted: () => this.onMuted(msg.id, !!msg.muted),
       signal: () => this.queueSignal(msg),
       full: () => this.endWith('full', { max: msg.max }),
       denied: () => this.endWith('denied', { reason: msg.reason }),
@@ -457,6 +479,10 @@ class Session {
   onWelcome(msg) {
     this.myId = msg.id;
     this.myName = msg.name;
+    this.canMuteOthers = !!msg.muteOthers;
+    this.mutedPeers = new Set(msg.muted || []);
+    // A new session starts unmuted on the backend: say so if we are not.
+    if (!this.micOn()) this.sendMute(msg.id, true);
     this.iceServers = msg.iceServers || [];
     if (this.status?.key === 'reconnecting') this.setStatus(null);
     this.refreshLabels();
@@ -488,6 +514,28 @@ class Session {
   endWith(key, values) {
     this.end();
     this.setStatus(key, values);
+  }
+
+  sendMute(id, muted) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'mute', id, muted }));
+    }
+  }
+
+  /** Someone's microphone was muted or unmuted for the room. */
+  onMuted(id, muted) {
+    if (id === this.myId) {
+      for (const track of this.cameraStream?.getAudioTracks() || []) track.enabled = !muted;
+      this.updateButtons();
+      return;
+    }
+    if (muted) this.mutedPeers.add(id);
+    else this.mutedPeers.delete(id);
+    for (const tile of this.peerTiles(id)) this.renderLabel(tile);
+  }
+
+  peerTiles(id) {
+    return [...this.ui.grid.querySelectorAll(`[data-peer="${CSS.escape(id)}"]`)];
   }
 
   sendSignal(to, data) {
@@ -640,10 +688,9 @@ class Session {
     clearInterval(peer.watchdog);
     peer.pc.close();
     this.peers.delete(id);
+    this.mutedPeers.delete(id);
     this.applyBudgets();
-    for (const tile of [...this.ui.grid.querySelectorAll(`[data-peer="${CSS.escape(id)}"]`)]) {
-      this.removeTile(tile.id);
-    }
+    for (const tile of this.peerTiles(id)) this.removeTile(tile.id);
   }
 
   // --- local controls --------------------------------------------------------
@@ -652,7 +699,12 @@ class Session {
     const tracks =
       kind === 'audio' ? this.cameraStream?.getAudioTracks() : this.cameraStream?.getVideoTracks();
     for (const track of tracks || []) track.enabled = !track.enabled;
+    if (kind === 'audio' && this.myId) this.sendMute(this.myId, !this.micOn());
     this.updateButtons();
+  }
+
+  micOn() {
+    return (this.cameraStream?.getAudioTracks() || []).some((track) => track.enabled);
   }
 
   async toggleScreen() {
@@ -751,6 +803,15 @@ class Session {
     ]);
     tile.dataset.peer = peer.id;
     tile.dataset.name = peer.name;
+    const muteOther = document.createElement('button');
+    muteOther.type = 'button';
+    muteOther.className = 'mute-other';
+    muteOther.setAttribute('part', 'button mute-other');
+    muteOther.addEventListener('click', (event) => {
+      event.stopPropagation(); // not a click on the tile (focus)
+      this.sendMute(peer.id, !this.mutedPeers.has(peer.id));
+    });
+    tile.append(muteOther);
     this.renderLabel(tile);
   }
 
@@ -796,10 +857,21 @@ class Session {
 
   renderLabel(tile) {
     const t = this.labels();
-    const key = tile.dataset.labelKey;
+    const camera = tile.classList.contains('camera');
+    const muted = camera && this.mutedPeers.has(tile.dataset.peer);
+    const key = muted ? 'peerMuted' : tile.dataset.labelKey;
     const name = tile.dataset.name ?? this.myName ?? '';
     const text = key ? format(t[key] ?? '', { name: name || this.host.getAttribute('name') || '' }) : name;
     tile.querySelector('.label').textContent = text;
+
+    const button = tile.querySelector('.mute-other');
+    if (!button) return;
+    // Every page silences a muted person, whatever their own page does.
+    tile.querySelector('video').muted = muted;
+    tile.classList.toggle('muted', muted);
+    tile.setAttribute('part', tile.className.replace('focus', '').trim());
+    button.hidden = !camera || !this.canMuteOthers;
+    button.textContent = format(muted ? t.unmuteOther : t.muteOther, { name });
   }
 
   refreshLabels() {

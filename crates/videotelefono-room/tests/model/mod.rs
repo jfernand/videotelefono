@@ -121,6 +121,8 @@ impl Model {
                 name: name.clone(),
                 peers,
                 ice_servers: vec![],
+                mute_others: true,
+                muted: vec![],
             },
         )];
         out.extend(members.iter().map(|other| {
